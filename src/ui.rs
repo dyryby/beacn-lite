@@ -11,6 +11,7 @@ use eframe::egui::{
     self, Align, Color32, ComboBox, Frame, Layout, Margin, RichText, Rounding, ScrollArea, Slider,
     Stroke, Vec2,
 };
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub struct BeacnApp {
@@ -21,6 +22,7 @@ pub struct BeacnApp {
     last_frame: Instant,
     dirty: bool,
     quit: bool,
+    icon_drafts: HashMap<usize, String>,
     #[cfg(windows)]
     tray: Option<WindowsTray>,
 }
@@ -61,6 +63,7 @@ impl BeacnApp {
             last_frame: Instant::now() - Duration::from_secs(10),
             dirty: true,
             quit: false,
+            icon_drafts: HashMap::new(),
             #[cfg(windows)]
             tray: None,
         }
@@ -167,6 +170,7 @@ impl BeacnApp {
         desired.display_brightness = settings.display_brightness;
         desired.button_brightness = settings.button_brightness;
         desired.dim_after_secs = settings.dim_after_secs;
+        desired.screen_off_after_secs = settings.screen_off_after_secs;
         if frame.is_some() {
             desired.frame = frame;
         }
@@ -436,7 +440,8 @@ impl BeacnApp {
                 ComboBox::from_id_salt(("icon", index))
                     .selected_text(current)
                     .show_ui(ui, |ui| {
-                        for choice in ["None", "Discord", "Spotify", "Custom PNG"] {
+                        for choice in ["None", "Discord", "Spotify", "Red Portrait", "Custom image"]
+                        {
                             ui.selectable_value(&mut picked, choice.to_string(), choice);
                         }
                     });
@@ -444,32 +449,62 @@ impl BeacnApp {
                     let stored = match picked.as_str() {
                         "Discord" => crate::icons::DISCORD.to_string(),
                         "Spotify" => crate::icons::SPOTIFY.to_string(),
-                        "Custom PNG" => slot
+                        "Red Portrait" => crate::icons::RED_PORTRAIT.to_string(),
+                        "Custom image" => slot
                             .icon
                             .strip_prefix(crate::icons::FILE_PREFIX)
                             .map(|path| format!("{}{path}", crate::icons::FILE_PREFIX))
+                            .filter(|value| value.len() > crate::icons::FILE_PREFIX.len())
                             .unwrap_or_else(|| crate::icons::FILE_PREFIX.to_string()),
                         _ => crate::icons::NONE.to_string(),
                     };
                     self.engine.set_icon(index, stored);
+                    self.icon_drafts.remove(&index);
                     self.dirty = true;
                 }
-                if slot.icon.starts_with(crate::icons::FILE_PREFIX) {
-                    let mut path = slot
+                if current == "Custom image" || slot.icon.starts_with(crate::icons::FILE_PREFIX) {
+                    ui.horizontal(|ui| {
+                        if ui.button("Choose image...").clicked() {
+                            match pick_image_file() {
+                                Some(path) => {
+                                    self.engine.import_icon(index, &path.display().to_string());
+                                    self.icon_drafts.remove(&index);
+                                    self.dirty = true;
+                                }
+                                None => {}
+                            }
+                        }
+                    });
+                    let stored_path = slot
                         .icon
                         .strip_prefix(crate::icons::FILE_PREFIX)
                         .unwrap_or("")
                         .to_string();
+                    let mut path = self.icon_drafts.get(&index).cloned().unwrap_or(stored_path);
                     ui.label(
-                        RichText::new("PNG path")
+                        RichText::new("Or paste a path. Quotes around it are fine.")
                             .size(11.0)
                             .color(Color32::from_rgb(168, 160, 148)),
                     );
-                    if ui.text_edit_singleline(&mut path).changed() {
-                        self.engine
-                            .set_icon(index, format!("{}{path}", crate::icons::FILE_PREFIX));
+                    let edited = ui.text_edit_singleline(&mut path);
+                    if edited.changed() {
+                        self.icon_drafts.insert(index, path.clone());
+                    }
+                    let use_path = ui.button("Use this path").clicked()
+                        || (edited.lost_focus() && self.icon_drafts.contains_key(&index));
+                    if use_path {
+                        self.engine.import_icon(index, &path);
+                        self.icon_drafts.remove(&index);
                         self.dirty = true;
                     }
+                }
+                if let Some((is_error, text)) = self.engine.icon_notes.get(&index) {
+                    let color = if *is_error {
+                        Color32::from_rgb(212, 120, 104)
+                    } else {
+                        Color32::from_rgb(140, 180, 140)
+                    };
+                    ui.label(RichText::new(text).size(12.0).color(color));
                 }
                 let mut rgb = config::parse_color(&slot.color);
                 if ui.color_edit_button_srgb(&mut rgb).changed() {
@@ -531,6 +566,33 @@ impl BeacnApp {
                     self.engine.set_button_brightness(buttons);
                     self.dirty = true;
                 }
+                ui.label(RichText::new("Screen dim").size(13.0));
+                if let Some(secs) = timeout_choice(
+                    ui,
+                    "dim-after",
+                    self.engine.config.settings.dim_after_secs,
+                    DIM_CHOICES,
+                ) {
+                    self.engine.set_dim_after(secs);
+                    self.dirty = true;
+                }
+                ui.label(RichText::new("Screen off").size(13.0));
+                if let Some(secs) = timeout_choice(
+                    ui,
+                    "screen-off",
+                    self.engine.config.settings.screen_off_after_secs,
+                    OFF_CHOICES,
+                ) {
+                    self.engine.set_screen_off_after(secs);
+                    self.dirty = true;
+                }
+                ui.label(
+                    RichText::new(
+                        "Dim and off are timers in this app, not settings stored in the mixer. Brightness can go down to 1, which is dim, but not fully black. Off blanks the screen; touch a knob and it comes back. Never leaves the screen as you set it.",
+                    )
+                    .size(12.0)
+                    .color(Color32::from_rgb(150, 146, 138)),
+                );
                 let mut login = self.engine.config.settings.start_on_login;
                 if ui.checkbox(&mut login, "Start on login").changed() {
                     match crate::autostart::set_enabled(login) {
@@ -713,13 +775,67 @@ fn dial_views(engine: &Engine) -> Vec<DialView> {
         .collect()
 }
 
+const DIM_CHOICES: &[(u16, &str)] = &[
+    (0, "Never"),
+    (30, "30 seconds"),
+    (60, "1 minute"),
+    (180, "3 minutes"),
+    (300, "5 minutes"),
+    (600, "10 minutes"),
+    (1800, "30 minutes"),
+];
+
+const OFF_CHOICES: &[(u16, &str)] = &[
+    (0, "Never"),
+    (300, "5 minutes"),
+    (600, "10 minutes"),
+    (1800, "30 minutes"),
+    (3600, "1 hour"),
+];
+
+fn timeout_choice(
+    ui: &mut egui::Ui,
+    id: &str,
+    current: u16,
+    choices: &[(u16, &str)],
+) -> Option<u16> {
+    let label = choices
+        .iter()
+        .find(|(secs, _)| *secs == current)
+        .map(|(_, name)| *name)
+        .unwrap_or("Custom");
+    let mut picked = current;
+    ComboBox::from_id_salt(id)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            for (secs, name) in choices {
+                ui.selectable_value(&mut picked, *secs, *name);
+            }
+        });
+    if picked != current {
+        Some(picked)
+    } else {
+        None
+    }
+}
+
+fn pick_image_file() -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Choose a dial icon")
+        .add_filter("PNG", &["png"])
+        .add_filter("JPEG", &["jpg", "jpeg"])
+        .pick_file()
+}
+
 fn icon_label(icon: &str) -> &'static str {
     if icon == crate::icons::DISCORD {
         "Discord"
     } else if icon == crate::icons::SPOTIFY {
         "Spotify"
+    } else if icon == crate::icons::RED_PORTRAIT {
+        "Red Portrait"
     } else if icon.starts_with(crate::icons::FILE_PREFIX) {
-        "Custom PNG"
+        "Custom image"
     } else {
         "None"
     }

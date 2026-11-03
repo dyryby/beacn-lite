@@ -29,6 +29,8 @@ pub struct DesiredOutput {
     pub display_brightness: u8,
     pub button_brightness: u8,
     pub dim_after_secs: u16,
+    /// `0` means the app never blanks the screen.
+    pub screen_off_after_secs: u16,
     pub leds: Vec<(LedId, Rgba)>,
     pub frame: Option<Vec<u8>>,
     pub generation: u64,
@@ -40,6 +42,7 @@ impl Default for DesiredOutput {
             display_brightness: 40,
             button_brightness: 8,
             dim_after_secs: 180,
+            screen_off_after_secs: 0,
             leds: Vec::new(),
             frame: None,
             generation: 1,
@@ -189,7 +192,7 @@ pub fn drive_session(
     let mut buttons = 0u16;
     let mut applied_gen = 0u64;
     let mut last_activity = Instant::now();
-    let mut dimmed = false;
+    let mut panel = IdlePanel::Awake;
     let mut loops = 0u32;
 
     loop {
@@ -205,12 +208,7 @@ pub fn drive_session(
 
         let snapshot = lock_desired(desired).clone();
         if snapshot.generation != applied_gen {
-            let level = if dimmed {
-                1
-            } else {
-                snapshot.display_brightness
-            };
-            write_simple(session, &SimpleCommand::SetDisplayBrightness(level))?;
+            wake_panel(session, &mut panel, snapshot.display_brightness)?;
             write_simple(
                 session,
                 &SimpleCommand::SetButtonBrightness(snapshot.button_brightness),
@@ -230,11 +228,27 @@ pub fn drive_session(
             write_simple(session, &SimpleCommand::Ping)?;
             applied_gen = snapshot.generation;
             last_activity = Instant::now();
-        } else if !dimmed
-            && last_activity.elapsed() >= Duration::from_secs(u64::from(snapshot.dim_after_secs))
-        {
-            write_simple(session, &SimpleCommand::SetDisplayBrightness(1))?;
-            dimmed = true;
+        } else {
+            let next = idle_panel(
+                last_activity.elapsed().as_secs(),
+                snapshot.dim_after_secs,
+                snapshot.screen_off_after_secs,
+            );
+            if next != panel {
+                match next {
+                    IdlePanel::Awake => {}
+                    IdlePanel::Dim => {
+                        write_simple(session, &SimpleCommand::SetDisplayBrightness(1))?;
+                    }
+                    IdlePanel::Off => {
+                        // Brightness cannot go below 1. Blanking uses the
+                        // enable message, which is the only "screen off" the
+                        // protocol has. The mixer itself has no sleep timer.
+                        write_simple(session, &SimpleCommand::SetEnabled(false))?;
+                    }
+                }
+                panel = next;
+            }
         }
 
         let report = if notify {
@@ -249,10 +263,9 @@ pub fn drive_session(
                     buttons = next;
                     if !inputs.is_empty() {
                         last_activity = Instant::now();
-                        if dimmed {
+                        if panel != IdlePanel::Awake {
                             let level = lock_desired(desired).display_brightness;
-                            write_simple(session, &SimpleCommand::SetDisplayBrightness(level))?;
-                            dimmed = false;
+                            wake_panel(session, &mut panel, level)?;
                         }
                         let _ = events.send(UsbEvent::Inputs(inputs));
                     }
@@ -261,6 +274,40 @@ pub fn drive_session(
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdlePanel {
+    Awake,
+    Dim,
+    Off,
+}
+
+/// Host-side idle policy. The firmware has no dim or sleep timer we can set.
+/// `0` for either timeout means "never".
+pub fn idle_panel(elapsed_secs: u64, dim_after: u16, off_after: u16) -> IdlePanel {
+    let off = u64::from(off_after);
+    let dim = u64::from(dim_after);
+    if off > 0 && elapsed_secs >= off {
+        IdlePanel::Off
+    } else if dim > 0 && elapsed_secs >= dim {
+        IdlePanel::Dim
+    } else {
+        IdlePanel::Awake
+    }
+}
+
+fn wake_panel(
+    session: &mut dyn DeviceSession,
+    panel: &mut IdlePanel,
+    brightness: u8,
+) -> Result<(), UsbError> {
+    if *panel == IdlePanel::Off {
+        write_simple(session, &SimpleCommand::SetEnabled(true))?;
+    }
+    write_simple(session, &SimpleCommand::SetDisplayBrightness(brightness))?;
+    *panel = IdlePanel::Awake;
+    Ok(())
 }
 
 fn handshake(session: &mut dyn DeviceSession) -> Result<ConnectedDevice, UsbError> {
@@ -483,6 +530,7 @@ mod tests {
             display_brightness: 40,
             button_brightness: 8,
             dim_after_secs: 180,
+            screen_off_after_secs: 0,
             leds: vec![(LedId::Dial1, Rgba::new(1, 2, 3))],
             frame: Some(vec![1, 2, 3, 4]),
         });
@@ -581,5 +629,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("write failed"));
+    }
+
+    #[test]
+    fn never_dim_or_sleep_stays_awake() {
+        assert_eq!(idle_panel(10_000, 0, 0), IdlePanel::Awake);
+        assert_eq!(idle_panel(10, 180, 0), IdlePanel::Awake);
+        assert_eq!(idle_panel(180, 180, 0), IdlePanel::Dim);
+        assert_eq!(idle_panel(60, 180, 300), IdlePanel::Awake);
+        assert_eq!(idle_panel(180, 180, 300), IdlePanel::Dim);
+        assert_eq!(idle_panel(300, 180, 300), IdlePanel::Off);
+        assert_eq!(idle_panel(30, 0, 60), IdlePanel::Awake);
+        assert_eq!(idle_panel(60, 0, 60), IdlePanel::Off);
     }
 }

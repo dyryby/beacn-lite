@@ -9,7 +9,7 @@ use crate::config::{self, AppConfig, LoadOutcome, Slot, SlotTarget};
 use crate::mapping::{self, MapEffect, MixerSlot, MixerState};
 use crate::protocol::{DeviceModel, DialId, InputEvent, LedId, Rgba};
 use crate::usb::ConnectedDevice;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,8 @@ pub struct Engine {
     pub link_note: Option<String>,
     pub config_note: Option<String>,
     pub sessions: Vec<LiveSession>,
+    /// Per-dial note about a custom icon. `true` means the text is an error.
+    pub icon_notes: HashMap<usize, (bool, String)>,
     read_only: bool,
     startup: Startup,
     applied: HashSet<(String, u8, bool)>,
@@ -82,6 +84,7 @@ impl Engine {
             link_note: None,
             config_note: note,
             sessions: Vec::new(),
+            icon_notes: HashMap::new(),
             read_only,
             startup,
             applied: HashSet::new(),
@@ -297,7 +300,32 @@ impl Engine {
         if let Some(slot) = self.slot_mut(index) {
             slot.icon = icon;
         }
+        self.icon_notes.remove(&index);
         self.persist();
+    }
+
+    /// Copy a user-picked image into the app's icons folder and assign it.
+    /// A bad path or unreadable file is reported on the dial and does not
+    /// replace an icon that already works.
+    pub fn import_icon(&mut self, index: usize, raw: &str) {
+        match crate::icons::import_user_icon(raw) {
+            Ok(stored) => {
+                if let Some(slot) = self.slot_mut(index) {
+                    slot.icon = format!("{}{}", crate::icons::FILE_PREFIX, stored.display());
+                }
+                self.icon_notes.insert(
+                    index,
+                    (
+                        false,
+                        "Copied the image into the Beacn Lite icons folder.".into(),
+                    ),
+                );
+                self.persist();
+            }
+            Err(err) => {
+                self.icon_notes.insert(index, (true, err));
+            }
+        }
     }
 
     pub fn add_slot(&mut self) {
@@ -348,7 +376,12 @@ impl Engine {
     }
 
     pub fn set_dim_after(&mut self, secs: u16) {
-        self.config.settings.dim_after_secs = secs.clamp(30, 300);
+        self.config.settings.dim_after_secs = Self::normalize_idle(secs);
+        self.persist();
+    }
+
+    pub fn set_screen_off_after(&mut self, secs: u16) {
+        self.config.settings.screen_off_after_secs = Self::normalize_idle(secs);
         self.persist();
     }
 
@@ -556,6 +589,14 @@ impl Engine {
 
     fn slot_mut(&mut self, index: usize) -> Option<&mut Slot> {
         self.config.profile_mut(self.model).slots.get_mut(index)
+    }
+
+    fn normalize_idle(secs: u16) -> u16 {
+        if secs == 0 {
+            0
+        } else {
+            secs.clamp(1, 7200)
+        }
     }
 
     fn clamp_page(&mut self) {

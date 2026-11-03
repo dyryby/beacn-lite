@@ -37,9 +37,13 @@ pub struct Settings {
     pub display_brightness: u8,
     #[serde(default = "default_button_brightness")]
     pub button_brightness: u8,
-    /// Seconds of idle time before the panel backlight dims.
+    /// Seconds of idle time before the panel dims. `0` means never.
     #[serde(default = "default_dim")]
     pub dim_after_secs: u16,
+    /// Seconds of idle time before this app blanks the screen. `0` means never.
+    /// The mixer has no sleep timer of its own.
+    #[serde(default)]
+    pub screen_off_after_secs: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +205,7 @@ impl Default for Settings {
             display_brightness: default_display_brightness(),
             button_brightness: default_button_brightness(),
             dim_after_secs: default_dim(),
+            screen_off_after_secs: 0,
         }
     }
 }
@@ -239,6 +244,11 @@ fn default_button_brightness() -> u8 {
 }
 fn default_dim() -> u16 {
     180
+}
+
+/// `0` is "never". Anything else has to be a real timeout, not a huge accident.
+fn valid_idle_timeout(secs: u16) -> bool {
+    secs == 0 || (1..=7200).contains(&secs)
 }
 fn default_volume() -> u8 {
     80
@@ -325,8 +335,12 @@ pub fn normalize(config: &mut AppConfig) -> bool {
     changed |= clamp_u8(&mut settings.volume_step_percent, 1, 10);
     changed |= clamp_u8(&mut settings.display_brightness, 1, 100);
     changed |= clamp_u8(&mut settings.button_brightness, 0, 10);
-    if !(30..=300).contains(&settings.dim_after_secs) {
+    if !valid_idle_timeout(settings.dim_after_secs) {
         settings.dim_after_secs = default_dim();
+        changed = true;
+    }
+    if !valid_idle_timeout(settings.screen_off_after_secs) {
+        settings.screen_off_after_secs = 0;
         changed = true;
     }
 
@@ -770,7 +784,7 @@ mod tests {
                 "volume_step_percent": 99,
                 "display_brightness": 0,
                 "button_brightness": 40,
-                "dim_after_secs": 1
+                "dim_after_secs": 8000
             },
             "profiles": [{
                 "model": "mix",
@@ -867,6 +881,16 @@ mod tests {
         assert_eq!(discord["volume"], 100);
         assert_eq!(discord["icon"], "discord");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn never_dim_and_never_off_are_valid() {
+        let mut config = AppConfig::default();
+        config.settings.dim_after_secs = 0;
+        config.settings.screen_off_after_secs = 0;
+        assert!(!normalize(&mut config));
+        assert_eq!(config.settings.dim_after_secs, 0);
+        assert_eq!(config.settings.screen_off_after_secs, 0);
     }
 
     #[test]
