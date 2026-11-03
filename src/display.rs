@@ -104,10 +104,12 @@ pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, St
         };
 
         if big {
+            // Name and volume sit in a short block directly under the color bar
+            // so the rest of the background stays clear.
             fill_rect(&mut image, x + 16, 12, col_w - 32, 8, stripe);
-            shade(&mut image, x + 8, 150, col_w - 16, 150);
-            draw_text_shadow(&mut image, x, col_w, 168, &label, 3);
-            draw_text_shadow(&mut image, x, col_w, 210, &number, 8);
+            shade(&mut image, x + 8, 20, col_w - 16, 100);
+            draw_text_shadow(&mut image, x, col_w, 26, &label, 3);
+            draw_text_shadow(&mut image, x, col_w, 54, &number, 7);
         } else if banner {
             let art_top = 28u32;
             let art_h = 250u32;
