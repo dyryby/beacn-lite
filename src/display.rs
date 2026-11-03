@@ -52,21 +52,19 @@ pub fn render_jpeg(
             None => ("EMPTY".into(), 0, false, false, None),
         };
 
-        let mut cursor_y = 18u32;
+        // Top to bottom: color bar, icon, centered name, level.
+        fill_rect(&mut image, x + 24, 16, col_w - 48, 10, stripe);
+        let icon_top = 36u32;
         if let Some(icon) = icon.as_ref() {
             let scale = icon_scale(icon);
             let drawn_w = icon.width * scale;
+            let drawn_h = icon.height * scale;
             let icon_x = x + col_w.saturating_sub(drawn_w) / 2;
-            blit_sprite(&mut image, icon_x, cursor_y, icon, scale);
-            cursor_y += icon.height * scale + 14;
-        } else {
-            cursor_y = 36;
+            let icon_y = icon_top + 72u32.saturating_sub(drawn_h) / 2;
+            blit_sprite(&mut image, icon_x, icon_y, icon, scale);
         }
-
-        fill_rect(&mut image, x + 28, cursor_y, col_w - 56, 6, stripe);
-        cursor_y += 16;
         let label = clip_chars(&label, 10);
-        draw_text(&mut image, x + 24, cursor_y, &label, 3, [232, 226, 216]);
+        draw_text_centered(&mut image, x, col_w, 118, &label, 3, [236, 236, 236]);
 
         let number = if muted {
             "MUTE".to_string()
@@ -76,13 +74,13 @@ pub fn render_jpeg(
             format!("{volume:>3}")
         };
         let num_color = if muted {
-            [212, 112, 96]
+            [232, 140, 128]
         } else if assigned {
-            [244, 236, 220]
+            [244, 244, 244]
         } else {
-            [120, 124, 130]
+            [150, 156, 166]
         };
-        draw_text(&mut image, x + 28, 210, &number, 8, num_color);
+        draw_text_centered(&mut image, x, col_w, 168, &number, 8, num_color);
 
         let bar_x = x + 24;
         let bar_w = col_w - 48;
@@ -108,6 +106,24 @@ pub fn render_jpeg(
 
 fn clip_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
+}
+
+fn text_width(text: &str, scale: u32) -> u32 {
+    text.chars().count() as u32 * 6 * scale.max(1)
+}
+
+fn draw_text_centered(
+    image: &mut RgbImage,
+    column_x: u32,
+    column_w: u32,
+    y: u32,
+    text: &str,
+    scale: u32,
+    color: [u8; 3],
+) {
+    let width = text_width(text, scale);
+    let x = column_x + column_w.saturating_sub(width) / 2;
+    draw_text(image, x, y, text, scale, color);
 }
 
 fn icon_scale(icon: &Sprite) -> u32 {

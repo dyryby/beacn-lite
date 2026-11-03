@@ -385,6 +385,11 @@ impl Engine {
         self.persist();
     }
 
+    pub fn set_last_icon_dir(&mut self, dir: &std::path::Path) {
+        self.config.settings.last_icon_dir = dir.display().to_string();
+        self.persist();
+    }
+
     pub fn set_start_on_login(&mut self, enabled: bool) {
         self.config.settings.start_on_login = enabled;
         self.persist();

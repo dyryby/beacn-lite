@@ -207,8 +207,12 @@ pub fn drive_session(
         }
 
         let snapshot = lock_desired(desired).clone();
+        // Screen redraws are not knob activity. Resetting the idle clock here
+        // kept the backlight at full brightness forever.
         if snapshot.generation != applied_gen {
-            wake_panel(session, &mut panel, snapshot.display_brightness)?;
+            if panel == IdlePanel::Off {
+                write_simple(session, &SimpleCommand::SetEnabled(true))?;
+            }
             write_simple(
                 session,
                 &SimpleCommand::SetButtonBrightness(snapshot.button_brightness),
@@ -226,8 +230,8 @@ pub fn drive_session(
                 send_image(session, frame)?;
             }
             write_simple(session, &SimpleCommand::Ping)?;
+            apply_panel(session, panel, snapshot.display_brightness)?;
             applied_gen = snapshot.generation;
-            last_activity = Instant::now();
         } else {
             let next = idle_panel(
                 last_activity.elapsed().as_secs(),
@@ -235,18 +239,10 @@ pub fn drive_session(
                 snapshot.screen_off_after_secs,
             );
             if next != panel {
-                match next {
-                    IdlePanel::Awake => {}
-                    IdlePanel::Dim => {
-                        write_simple(session, &SimpleCommand::SetDisplayBrightness(1))?;
-                    }
-                    IdlePanel::Off => {
-                        // Brightness cannot go below 1. Blanking uses the
-                        // enable message, which is the only "screen off" the
-                        // protocol has. The mixer itself has no sleep timer.
-                        write_simple(session, &SimpleCommand::SetEnabled(false))?;
-                    }
+                if panel == IdlePanel::Off && next != IdlePanel::Off {
+                    write_simple(session, &SimpleCommand::SetEnabled(true))?;
                 }
+                apply_panel(session, next, snapshot.display_brightness)?;
                 panel = next;
             }
         }
@@ -264,8 +260,12 @@ pub fn drive_session(
                     if !inputs.is_empty() {
                         last_activity = Instant::now();
                         if panel != IdlePanel::Awake {
+                            if panel == IdlePanel::Off {
+                                write_simple(session, &SimpleCommand::SetEnabled(true))?;
+                            }
                             let level = lock_desired(desired).display_brightness;
-                            wake_panel(session, &mut panel, level)?;
+                            apply_panel(session, IdlePanel::Awake, level)?;
+                            panel = IdlePanel::Awake;
                         }
                         let _ = events.send(UsbEvent::Inputs(inputs));
                     }
@@ -297,16 +297,26 @@ pub fn idle_panel(elapsed_secs: u64, dim_after: u16, off_after: u16) -> IdlePane
     }
 }
 
-fn wake_panel(
+fn apply_panel(
     session: &mut dyn DeviceSession,
-    panel: &mut IdlePanel,
-    brightness: u8,
+    panel: IdlePanel,
+    awake_brightness: u8,
 ) -> Result<(), UsbError> {
-    if *panel == IdlePanel::Off {
-        write_simple(session, &SimpleCommand::SetEnabled(true))?;
+    match panel {
+        IdlePanel::Awake => {
+            write_simple(
+                session,
+                &SimpleCommand::SetDisplayBrightness(awake_brightness),
+            )?;
+        }
+        IdlePanel::Dim => {
+            // The protocol's darkest backlight step is 1, not 0.
+            write_simple(session, &SimpleCommand::SetDisplayBrightness(1))?;
+        }
+        IdlePanel::Off => {
+            write_simple(session, &SimpleCommand::SetEnabled(false))?;
+        }
     }
-    write_simple(session, &SimpleCommand::SetDisplayBrightness(brightness))?;
-    *panel = IdlePanel::Awake;
     Ok(())
 }
 
@@ -641,5 +651,11 @@ mod tests {
         assert_eq!(idle_panel(300, 180, 300), IdlePanel::Off);
         assert_eq!(idle_panel(30, 0, 60), IdlePanel::Awake);
         assert_eq!(idle_panel(60, 0, 60), IdlePanel::Off);
+        // Dim with "turn screen off" set to never must dim, and must not blank.
+        assert_eq!(idle_panel(29, 30, 0), IdlePanel::Awake);
+        assert_eq!(idle_panel(30, 30, 0), IdlePanel::Dim);
+        assert_eq!(idle_panel(86_400, 30, 0), IdlePanel::Dim);
+        // Both never: stay at the chosen brightness no matter how long it sits.
+        assert_eq!(idle_panel(86_400, 0, 0), IdlePanel::Awake);
     }
 }

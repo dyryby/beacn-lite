@@ -44,6 +44,9 @@ pub struct Settings {
     /// The mixer has no sleep timer of its own.
     #[serde(default)]
     pub screen_off_after_secs: u16,
+    /// Last folder used by the icon file dialog. Empty means Pictures.
+    #[serde(default)]
+    pub last_icon_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +209,7 @@ impl Default for Settings {
             button_brightness: default_button_brightness(),
             dim_after_secs: default_dim(),
             screen_off_after_secs: 0,
+            last_icon_dir: String::new(),
         }
     }
 }

@@ -205,7 +205,7 @@ impl BeacnApp {
         ui.label(
             RichText::new(format!("Config  {}", self.engine.config_path().display()))
                 .size(12.0)
-                .color(Color32::from_rgb(140, 136, 128)),
+                .color(text_secondary()),
         );
     }
 
@@ -215,7 +215,7 @@ impl BeacnApp {
             ui.label(
                 RichText::new("per-app volume")
                     .size(14.0)
-                    .color(Color32::from_rgb(168, 160, 148)),
+                    .color(text_secondary()),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Quit").clicked() {
@@ -334,33 +334,42 @@ impl BeacnApp {
             Color32::from_rgb(r, g, b)
         };
         Frame::none()
-            .fill(Color32::from_rgb(32, 34, 38))
+            .fill(CARD)
             .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::same(14.0))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 50, 56)))
+            .inner_margin(Margin::same(16.0))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 52, 64)))
             .show(ui, |ui| {
+                let bar = ui.available_width();
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar, 4.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, Rounding::same(2.0), accent);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 7.0, accent);
                     ui.label(
                         RichText::new(format!("Dial {}", offset + 1))
-                            .strong()
-                            .size(15.0),
+                            .size(13.0)
+                            .color(text_secondary()),
                     );
-                    if slot.muted {
-                        ui.label(
-                            RichText::new("MUTED")
-                                .size(11.0)
-                                .color(Color32::from_rgb(212, 120, 104)),
-                        );
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if slot.muted {
+                            ui.label(
+                                RichText::new("MUTED")
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(255, 176, 160)),
+                            );
+                        }
+                        let mute_label = if slot.muted { "Unmute" } else { "Mute" };
+                        if ui.button(mute_label).clicked() {
+                            self.engine.set_muted(index, !slot.muted);
+                            self.dirty = true;
+                        }
+                    });
                 });
-                let mut label = slot.label.clone();
-                if ui.text_edit_singleline(&mut label).changed() {
-                    self.engine.set_label(index, label);
-                    self.dirty = true;
-                }
+                ui.label(
+                    RichText::new(format!("{}%", slot.volume))
+                        .size(40.0)
+                        .strong()
+                        .color(text_primary()),
+                );
                 let mut volume = slot.volume as f32;
                 let slider = Slider::new(&mut volume, 0.0..=100.0)
                     .show_value(false)
@@ -369,23 +378,18 @@ impl BeacnApp {
                     self.engine.set_volume(index, volume.round() as u8);
                     self.dirty = true;
                 }
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{}%", slot.volume))
-                            .size(22.0)
-                            .strong(),
-                    );
-                    let mute_label = if slot.muted { "Unmute" } else { "Mute" };
-                    if ui.button(mute_label).clicked() {
-                        self.engine.set_muted(index, !slot.muted);
-                        self.dirty = true;
-                    }
-                });
+                ui.label(RichText::new("Name").size(12.0).color(text_secondary()));
+                let mut label = slot.label.clone();
+                if ui.text_edit_singleline(&mut label).changed() {
+                    self.engine.set_label(index, label);
+                    self.dirty = true;
+                }
+                ui.label(RichText::new("Apps").size(12.0).color(text_secondary()));
                 if slot.targets.is_empty() {
                     ui.label(
                         RichText::new("No apps on this dial yet.")
                             .size(11.0)
-                            .color(Color32::from_rgb(168, 160, 148)),
+                            .color(text_secondary()),
                     );
                 }
                 let targets = slot.targets.clone();
@@ -405,7 +409,7 @@ impl BeacnApp {
                             ui.label(
                                 RichText::new("Applies when this app plays audio.")
                                     .size(11.0)
-                                    .color(Color32::from_rgb(168, 160, 148)),
+                                    .color(text_secondary()),
                             );
                         }
                     }
@@ -423,9 +427,11 @@ impl BeacnApp {
                         }
                     });
                 ui.label(
-                    RichText::new("One number for the whole group. New apps jump to it.")
-                        .size(11.0)
-                        .color(Color32::from_rgb(150, 146, 138)),
+                    RichText::new(
+                        "One level for every app on this dial. Apps you add later jump to it.",
+                    )
+                    .size(12.0)
+                    .color(text_secondary()),
                 );
                 if self.engine.duplicate_target(index) {
                     ui.label(
@@ -465,13 +471,17 @@ impl BeacnApp {
                 if current == "Custom image" || slot.icon.starts_with(crate::icons::FILE_PREFIX) {
                     ui.horizontal(|ui| {
                         if ui.button("Choose image...").clicked() {
-                            match pick_image_file() {
-                                Some(path) => {
-                                    self.engine.import_icon(index, &path.display().to_string());
-                                    self.icon_drafts.remove(&index);
-                                    self.dirty = true;
+                            let start =
+                                icon_picker_start(&self.engine.config.settings.last_icon_dir);
+                            if let Some(path) = pick_image_file(&start) {
+                                if let Some(folder) = path.parent() {
+                                    if folder != config::config_dir().join("icons") {
+                                        self.engine.set_last_icon_dir(folder);
+                                    }
                                 }
-                                None => {}
+                                self.engine.import_icon(index, &path.display().to_string());
+                                self.icon_drafts.remove(&index);
+                                self.dirty = true;
                             }
                         }
                     });
@@ -484,7 +494,7 @@ impl BeacnApp {
                     ui.label(
                         RichText::new("Or paste a path. Quotes around it are fine.")
                             .size(11.0)
-                            .color(Color32::from_rgb(168, 160, 148)),
+                            .color(text_secondary()),
                     );
                     let edited = ui.text_edit_singleline(&mut path);
                     if edited.changed() {
@@ -519,7 +529,7 @@ impl BeacnApp {
 
     fn settings(&mut self, ui: &mut egui::Ui) {
         Frame::none()
-            .fill(Color32::from_rgb(28, 30, 34))
+            .fill(CARD)
             .rounding(Rounding::same(12.0))
             .inner_margin(Margin::same(14.0))
             .show(ui, |ui| {
@@ -541,7 +551,7 @@ impl BeacnApp {
                         open_folder(self.engine.config_path());
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 let mut step = self.engine.config.settings.volume_step_percent;
                 if ui
                     .add(Slider::new(&mut step, 1..=10).text("percent per detent"))
@@ -550,6 +560,13 @@ impl BeacnApp {
                     self.engine.set_step(step);
                     self.dirty = true;
                 }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Screen")
+                        .size(16.0)
+                        .strong()
+                        .color(text_primary()),
+                );
                 let mut display = self.engine.config.settings.display_brightness;
                 if ui
                     .add(Slider::new(&mut display, 1..=100).text("screen brightness"))
@@ -566,7 +583,11 @@ impl BeacnApp {
                     self.engine.set_button_brightness(buttons);
                     self.dirty = true;
                 }
-                ui.label(RichText::new("Screen dim").size(13.0));
+                ui.label(
+                    RichText::new("Dim screen after")
+                        .size(14.0)
+                        .color(text_primary()),
+                );
                 if let Some(secs) = timeout_choice(
                     ui,
                     "dim-after",
@@ -576,7 +597,11 @@ impl BeacnApp {
                     self.engine.set_dim_after(secs);
                     self.dirty = true;
                 }
-                ui.label(RichText::new("Screen off").size(13.0));
+                ui.label(
+                    RichText::new("Turn screen off after")
+                        .size(14.0)
+                        .color(text_primary()),
+                );
                 if let Some(secs) = timeout_choice(
                     ui,
                     "screen-off",
@@ -588,10 +613,10 @@ impl BeacnApp {
                 }
                 ui.label(
                     RichText::new(
-                        "Dim and off are timers in this app, not settings stored in the mixer. Brightness can go down to 1, which is dim, but not fully black. Off blanks the screen; touch a knob and it comes back. Never leaves the screen as you set it.",
+                        "Dim lowers the backlight after you stop using the knobs. Off blanks the screen later. Never skips that step. Touch a knob to bring the brightness back.",
                     )
-                    .size(12.0)
-                    .color(Color32::from_rgb(150, 146, 138)),
+                    .size(13.0)
+                    .color(text_secondary()),
                 );
                 let mut login = self.engine.config.settings.start_on_login;
                 if ui.checkbox(&mut login, "Start on login").changed() {
@@ -607,7 +632,7 @@ impl BeacnApp {
                         "A dial press mutes every app on that dial. Turning it up unmutes them and sets them all to the same level. Mix Create page buttons move between groups of four slots.",
                     )
                     .size(12.0)
-                    .color(Color32::from_rgb(150, 146, 138)),
+                    .color(text_secondary()),
                 );
             });
     }
@@ -624,7 +649,7 @@ impl BeacnApp {
                         "These buttons stand in for the real dials. Quit and run without --demo on the machine that has the mixer.",
                     )
                     .size(12.0)
-                    .color(Color32::from_rgb(176, 164, 148)),
+                    .color(text_secondary()),
                 );
                 ui.horizontal_wrapped(|ui| {
                     for dial in DialId::ALL {
@@ -819,11 +844,45 @@ fn timeout_choice(
     }
 }
 
-fn pick_image_file() -> Option<std::path::PathBuf> {
+fn icon_picker_start(last: &str) -> std::path::PathBuf {
+    let icons = config::config_dir().join("icons");
+    if !last.is_empty() {
+        let folder = std::path::PathBuf::from(last);
+        if folder.is_dir() && folder != icons && !folder.starts_with(&icons) {
+            return folder;
+        }
+    }
+    pictures_dir()
+}
+
+fn pictures_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let pictures = std::path::PathBuf::from(home).join("Pictures");
+        if pictures.is_dir() {
+            return pictures;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let pictures = std::path::PathBuf::from(home).join("Pictures");
+        if pictures.is_dir() {
+            return pictures;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+fn pick_image_file(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    // One filter lists PNG and JPEG together. A PNG-only filter hides .jpg
+    // files in the Windows dialog, which is what made them look missing.
     rfd::FileDialog::new()
         .set_title("Choose a dial icon")
-        .add_filter("PNG", &["png"])
-        .add_filter("JPEG", &["jpg", "jpeg"])
+        .set_directory(start)
+        .add_filter(
+            "PNG and JPEG",
+            &["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"],
+        )
+        .add_filter("All files", &["*"])
         .pick_file()
 }
 
@@ -887,24 +946,39 @@ fn open_folder(file: &std::path::Path) {
     let _ = command.arg(dir).spawn();
 }
 
+const CARD: Color32 = Color32::from_rgb(28, 32, 40);
+
+fn text_primary() -> Color32 {
+    Color32::from_rgb(244, 246, 250)
+}
+
+fn text_secondary() -> Color32 {
+    Color32::from_rgb(198, 206, 218)
+}
+
 fn apply_style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.button_padding = Vec2::new(10.0, 6.0);
+    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.visuals.dark_mode = true;
-    style.visuals.window_fill = Color32::from_rgb(22, 23, 26);
-    style.visuals.panel_fill = Color32::from_rgb(22, 23, 26);
-    style.visuals.extreme_bg_color = Color32::from_rgb(16, 17, 19);
-    style.visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(32, 34, 38);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(58, 60, 66);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(64, 60, 52);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(208, 138, 58);
-    style.visuals.selection.bg_fill = Color32::from_rgb(208, 138, 58);
-    style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(208, 138, 58));
-    style.visuals.override_text_color = Some(Color32::from_rgb(236, 230, 220));
-    style.visuals.widgets.inactive.fg_stroke =
-        Stroke::new(1.0_f32, Color32::from_rgb(236, 230, 220));
-    style.visuals.widgets.hovered.fg_stroke =
-        Stroke::new(1.0_f32, Color32::from_rgb(255, 248, 236));
+    style.visuals.window_fill = Color32::from_rgb(14, 16, 20);
+    style.visuals.panel_fill = Color32::from_rgb(14, 16, 20);
+    style.visuals.faint_bg_color = CARD;
+    style.visuals.extreme_bg_color = Color32::from_rgb(12, 14, 18);
+    style.visuals.code_bg_color = Color32::from_rgb(12, 14, 18);
+    style.visuals.override_text_color = Some(text_primary());
+    let text = Stroke::new(1.0_f32, text_primary());
+    style.visuals.widgets.noninteractive.fg_stroke = text;
+    style.visuals.widgets.noninteractive.bg_fill = CARD;
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 42, 54);
+    style.visuals.widgets.inactive.fg_stroke = text;
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 56, 72);
+    style.visuals.widgets.hovered.fg_stroke = text;
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(58, 68, 88);
+    style.visuals.widgets.active.fg_stroke = text;
+    style.visuals.widgets.open.bg_fill = Color32::from_rgb(36, 42, 54);
+    style.visuals.widgets.open.fg_stroke = text;
+    style.visuals.selection.bg_fill = Color32::from_rgb(56, 84, 122);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(120, 164, 214));
     ctx.set_style(style);
 }
