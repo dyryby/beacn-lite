@@ -160,28 +160,57 @@ pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, St
                 num_color,
             );
         } else {
-            // Now Playing: color bar, icon, centered name, level.
-            // The song bar is drawn once, under all four columns.
-            fill_rect(&mut image, x + 24, 16, col_w - 48, 10, stripe);
-            let icon_top = 36u32;
+            // Now Playing, top to bottom: color bar, large icon, name,
+            // volume, then the song bar and the level meters.
+            fill_rect(
+                &mut image,
+                x + 24,
+                NP_COLOR_Y,
+                col_w - 48,
+                NP_COLOR_H,
+                stripe,
+            );
             if let Some(icon) = icon.as_ref() {
                 let scale = icon_scale(icon);
                 let drawn_w = icon.width * scale;
                 let drawn_h = icon.height * scale;
+                let slot_h = NP_NAME_Y.saturating_sub(10 + NP_ICON_TOP);
                 let icon_x = x + col_w.saturating_sub(drawn_w) / 2;
-                let icon_y = icon_top + 72u32.saturating_sub(drawn_h) / 2;
+                let icon_y = NP_ICON_TOP + slot_h.saturating_sub(drawn_h) / 2;
                 blit_sprite(&mut image, icon_x, icon_y, icon, scale);
             }
-            draw_text_centered(&mut image, x, col_w, 118, &label, 3, [236, 236, 236]);
-            draw_text_centered(&mut image, x, col_w, 168, &number, 8, num_color);
+            draw_text_centered(
+                &mut image,
+                x,
+                col_w,
+                NP_NAME_Y,
+                &label,
+                NP_NAME_SCALE,
+                [236, 236, 236],
+            );
+            draw_text_centered(
+                &mut image,
+                x,
+                col_w,
+                NP_VOL_Y,
+                &number,
+                NP_VOL_SCALE,
+                num_color,
+            );
 
             let bar_x = x + 24;
             let bar_w = col_w - 48;
-            let bar_y = 400u32;
-            fill_rect(&mut image, bar_x, bar_y, bar_w, 28, [42, 44, 48]);
+            fill_rect(
+                &mut image,
+                bar_x,
+                NP_METER_Y,
+                bar_w,
+                NP_METER_H,
+                [42, 44, 48],
+            );
             if assigned && !muted {
                 let filled = (u32::from(volume) * bar_w) / 100;
-                fill_rect(&mut image, bar_x, bar_y, filled, 28, stripe);
+                fill_rect(&mut image, bar_x, NP_METER_Y, filled, NP_METER_H, stripe);
             }
         }
     }
@@ -206,10 +235,22 @@ const BANNER_BAR_H: u32 = 8;
 const BANNER_STRIP_Y: u32 = BANNER_BAR_H + BANNER_HEIGHT;
 const BANNER_STRIP_H: u32 = DISPLAY_HEIGHT - BANNER_STRIP_Y;
 
-/// Song strip above the level meters. Same rectangle when idle and when a
-/// track is playing, so the columns do not jump.
-const NOW_BAR_Y: u32 = 304;
-const NOW_BAR_H: u32 = 84;
+/// Now Playing column. The icon slot is the space between the color bar and
+/// the name. Volume sits on the song bar, and the meters sit under that bar.
+const NP_COLOR_Y: u32 = 8;
+const NP_COLOR_H: u32 = 8;
+const NP_ICON_TOP: u32 = 22;
+const NP_ICON_MAX: u32 = 112;
+const NP_NAME_Y: u32 = 208;
+const NP_NAME_SCALE: u32 = 3;
+const NP_VOL_Y: u32 = 238;
+const NP_VOL_SCALE: u32 = 8;
+const NP_METER_Y: u32 = 400;
+const NP_METER_H: u32 = 28;
+
+/// Song strip. Same rectangle when idle and when a track is playing.
+const NOW_BAR_Y: u32 = 302;
+const NOW_BAR_H: u32 = 86;
 const NOW_BAR_FILL: [u8; 3] = [46, 54, 70];
 
 fn draw_now_playing_bar(image: &mut RgbImage, line: &str) {
@@ -233,7 +274,7 @@ fn draw_now_playing_bar(image: &mut RgbImage, line: &str) {
         "Nothing playing".to_string()
     } else {
         let room = ((DISPLAY_WIDTH.saturating_sub(96)) / (6 * scale)) as usize;
-        fit_text(line.trim(), room.max(8))
+        fit_text(line, room.max(8))
     };
     let text_h = 7 * scale;
     let text_y = NOW_BAR_Y + NOW_BAR_H.saturating_sub(text_h) / 2;
@@ -325,22 +366,83 @@ fn clip_chars(text: &str, max: usize) -> String {
 }
 
 fn text_width(text: &str, scale: u32) -> u32 {
+    let text = panel_text(text);
     text.chars().count() as u32 * 6 * scale.max(1)
 }
 
-/// Shorten a line so it fits the panel. Long Spotify titles are cut, not
-/// scrolled, so the screen is not redrawn just to animate text.
+/// Turn titles into text this panel can draw. Fancy dashes, quotes, and the
+/// ellipsis become ASCII. Trademark marks, emoji, and anything else without
+/// a glyph are dropped instead of drawn as a box. Scrolling would repaint the
+/// whole panel every frame, so a long line is cut with `...`.
+pub fn panel_text(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{00ad}'
+            )
+        {
+            continue;
+        }
+        for piece in fold_char(ch).chars() {
+            if glyph(piece).is_some() {
+                out.push(piece);
+            }
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Shorten a line so it fits the panel. Long titles are cut, not scrolled,
+/// so the screen is not redrawn just to animate text.
 pub fn fit_text(text: &str, max_chars: usize) -> String {
+    let text = panel_text(text);
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max_chars {
-        return text.to_string();
+        return text;
     }
-    if max_chars <= 2 {
+    if max_chars <= 3 {
         return chars.into_iter().take(max_chars).collect();
     }
-    let mut shortened: String = chars.into_iter().take(max_chars - 2).collect();
-    shortened.push_str("..");
+    let mut shortened: String = chars.into_iter().take(max_chars - 3).collect();
+    shortened.push_str("...");
     shortened
+}
+
+fn fold_char(ch: char) -> String {
+    match ch {
+        '–' | '—' | '―' | '−' | '‐' | '‑' | '•' | '·' | '∙' | '‧' | '⋅' => {
+            "-".to_string()
+        }
+        '‘' | '’' | '‚' | '‛' | '′' => "'".to_string(),
+        '“' | '”' | '„' | '‟' | '″' => "\"".to_string(),
+        '…' => "...".to_string(),
+        '\u{00a0}' | '\u{202f}' | '\u{2007}' | '\u{2009}' | '\u{200a}' => " ".to_string(),
+        '™' | '®' | '©' | '℠' => String::new(),
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' => "A".to_string(),
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => "a".to_string(),
+        'Ç' | 'Ć' | 'Č' => "C".to_string(),
+        'ç' | 'ć' | 'č' => "c".to_string(),
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' => "E".to_string(),
+        'è' | 'é' | 'ê' | 'ë' | 'ē' => "e".to_string(),
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ī' => "I".to_string(),
+        'ì' | 'í' | 'î' | 'ï' | 'ī' => "i".to_string(),
+        'Ñ' | 'Ń' => "N".to_string(),
+        'ñ' | 'ń' => "n".to_string(),
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' => "O".to_string(),
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => "o".to_string(),
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ū' => "U".to_string(),
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' => "u".to_string(),
+        'Ý' | 'Ÿ' => "Y".to_string(),
+        'ý' | 'ÿ' => "y".to_string(),
+        'Æ' => "AE".to_string(),
+        'æ' => "ae".to_string(),
+        'Œ' => "OE".to_string(),
+        'œ' => "oe".to_string(),
+        'ß' => "ss".to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Scale so the image covers `tw` by `th`, then keep the center.
@@ -466,7 +568,7 @@ fn draw_text_centered(
 
 fn icon_scale(icon: &Sprite) -> u32 {
     let longest = icon.width.max(icon.height).max(1);
-    (72 / longest).max(1)
+    (NP_ICON_MAX / longest).max(1)
 }
 
 /// Integer scale, one source pixel to a solid block. That is nearest-neighbor.
@@ -501,8 +603,11 @@ fn fill_rect(image: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, color: [u8; 3
 fn draw_text(image: &mut RgbImage, x: u32, y: u32, text: &str, scale: u32, color: [u8; 3]) {
     let mut cursor = x;
     let scale = scale.max(1);
+    let text = panel_text(text);
     for ch in text.chars() {
-        let glyph = glyph(ch);
+        let Some(glyph) = glyph(ch) else {
+            continue;
+        };
         for row in 0..7u32 {
             let bits = glyph[row as usize];
             for col in 0..5u32 {
@@ -522,8 +627,8 @@ fn draw_text(image: &mut RgbImage, x: u32, y: u32, text: &str, scale: u32, color
     }
 }
 
-fn glyph(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
+fn glyph(ch: char) -> Option<[u8; 7]> {
+    let rows = match ch.to_ascii_uppercase() {
         ' ' => [0, 0, 0, 0, 0, 0, 0],
         'A' => [
             0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
@@ -640,10 +745,26 @@ fn glyph(ch: char) -> [u8; 7] {
         '%' => [
             0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011,
         ],
-        _ => [
-            0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111,
+        '.' => [0, 0, 0, 0, 0, 0, 0b00110],
+        '\'' => [0b00100, 0b00100, 0b00100, 0, 0, 0, 0],
+        '"' => [0b01010, 0b01010, 0b01010, 0, 0, 0, 0],
+        ',' => [0, 0, 0, 0, 0, 0b00100, 0b01000],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
+        '?' => [0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0, 0b00100],
+        '&' => [
+            0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101,
         ],
-    }
+        ':' => [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0],
+        '+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        _ => return None,
+    };
+    Some(rows)
 }
 
 #[cfg(test)]
@@ -696,8 +817,30 @@ mod tests {
                 .any(|pixel| pixel[2] > 180 && pixel[2] > pixel[0]),
             "discord icon pixels should survive jpeg"
         );
-        assert!(glyph(' ').iter().all(|row| *row == 0));
-        assert!(glyph('8').iter().any(|row| *row != 0));
+        assert!(glyph(' ').unwrap().iter().all(|row| *row == 0));
+        assert!(glyph('8').unwrap().iter().any(|row| *row != 0));
+        assert!(glyph('\u{2122}').is_none());
+        assert_eq!(panel_text("A\u{2014}B\u{2122} \n"), "A-B");
+        let vol_bottom = NP_VOL_Y + 7 * NP_VOL_SCALE;
+        assert!(
+            NOW_BAR_Y >= vol_bottom && NOW_BAR_Y - vol_bottom <= 12,
+            "song bar should sit just under the volume numbers"
+        );
+        assert!(
+            NP_METER_Y >= NOW_BAR_Y + NOW_BAR_H && NP_METER_Y - (NOW_BAR_Y + NOW_BAR_H) <= 16,
+            "level meters sit under the song bar without covering it"
+        );
+        let icon = Sprite {
+            width: 32,
+            height: 32,
+            rgba: vec![255; 32 * 32 * 4],
+        };
+        let scale = icon_scale(&icon);
+        let drawn = 32 * scale;
+        assert!(
+            (96..=112).contains(&drawn),
+            "a 32px icon should draw at about 96-112px, got {drawn}"
+        );
         let idle = render_scene(
             DeviceModel::Mix,
             &Scene {
@@ -759,7 +902,7 @@ mod tests {
             "the caption should change inside the same bar, changed pixels {changed}"
         );
         assert_eq!(fit_text("short", 10), "short");
-        assert_eq!(fit_text("abcdefghij", 6), "abcd..");
+        assert_eq!(fit_text("abcdefghij", 6), "abc...");
         let wide = image::DynamicImage::ImageRgb8(RgbImage::from_fn(40, 10, |px, _| {
             if px < 20 {
                 Rgb([255, 0, 0])

@@ -530,7 +530,7 @@ impl BeacnApp {
                                 self.dirty = true;
                             }
                         }
-                        ui.label(size_caption("24×24, up to 32×32"));
+                        ui.label(size_caption("32×32 source, about 96px on screen"));
                     });
                     let stored_path = slot
                         .icon
