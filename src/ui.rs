@@ -42,7 +42,8 @@ pub fn run(app: BeacnApp) -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1080.0, 760.0])
         .with_min_inner_size([680.0, 560.0])
-        .with_title("Beacn Lite");
+        .with_title("Beacn Lite")
+        .with_icon(app_icon());
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -922,23 +923,24 @@ impl WindowsTray {
     }
 }
 
+fn app_icon() -> egui::viewport::IconData {
+    let (width, height, rgba) = rasterize_app_icon(256);
+    egui::viewport::IconData { rgba, width, height }
+}
+
+/// Square RGBA icon from `assets/beacn-lite-icon.png`.
+fn rasterize_app_icon(size: u32) -> (u32, u32, Vec<u8>) {
+    let image = image::load_from_memory(include_bytes!("../assets/beacn-lite-icon.png"))
+        .expect("assets/beacn-lite-icon.png is a PNG");
+    let resized = image.resize_exact(size, size, image::imageops::FilterType::Lanczos3);
+    let rgba = resized.to_rgba8();
+    (rgba.width(), rgba.height(), rgba.into_raw())
+}
+
 #[cfg(windows)]
 fn tray_pixels() -> Vec<u8> {
-    let mut pixels = vec![0u8; 32 * 32 * 4];
-    for y in 0..32 {
-        for x in 0..32 {
-            let dx = x as i32 - 16;
-            let dy = y as i32 - 16;
-            let i = (y * 32 + x) * 4;
-            if dx * dx + dy * dy <= 14 * 14 {
-                pixels[i] = 208;
-                pixels[i + 1] = 138;
-                pixels[i + 2] = 58;
-                pixels[i + 3] = 255;
-            }
-        }
-    }
-    pixels
+    let (_width, _height, rgba) = rasterize_app_icon(32);
+    rgba
 }
 
 fn device_line(device: &ConnectedDevice) -> String {
@@ -1170,6 +1172,19 @@ fn text_primary() -> Color32 {
 
 fn text_secondary() -> Color32 {
     Color32::from_rgb(198, 206, 218)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rasterize_app_icon;
+
+    #[test]
+    fn bundled_icon_is_square_rgba() {
+        let (width, height, rgba) = rasterize_app_icon(32);
+        assert_eq!((width, height), (32, 32));
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        assert!(rgba.iter().any(|byte| *byte != 0));
+    }
 }
 
 fn apply_style(ctx: &egui::Context) {
