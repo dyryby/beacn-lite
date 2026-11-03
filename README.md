@@ -17,11 +17,11 @@ The official app is heavy, it crashes, and it resets configs. Beacn Lite stays i
 - **Per-dial app volume** on Windows, through WASAPI. Point a dial at an app, a playback device, or the system volume.
 - **Several apps on one dial.** They share a single level. Turning the dial, or pressing it to mute, applies to every app on that dial.
 - **Screen layouts** on the mixer display:
-  - **Now Playing** shows a color bar, icon, name, and level, plus a bar for whatever Windows says is playing.
+  - **Now Playing** shows a color bar, your image, the name, and the level, plus a bar for whatever Windows says is playing.
   - **Big Picture** fills the screen with one picture. Names and volumes sit on top.
-  - **Banner** gives each dial a tall picture. Without one, that dial's icon is scaled up.
-- **Custom icons.** PNG and JPG both work.
-  - Now Playing dial icon: **152×152**. A **32×32** pixel-art icon stays sharp too.
+  - **Banner** gives each dial a tall picture. Without one, that dial's own image is used. With neither, the column stays plain.
+- **Your own images.** There are no built-in dial pictures. Press **Choose image** and pick a PNG or JPG.
+  - Now Playing: **152×152**. A **32×32** picture stays sharp.
   - Big Picture: **800×480**.
   - Banner: **200×384**.
 - **Dim and sleep timers.** Dim the screen after a while, or turn it off. Touch a knob to bring it back. Each timer can be set to Never.

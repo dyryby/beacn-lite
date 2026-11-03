@@ -1,20 +1,14 @@
-//! Original pixel-art dial icons.
+//! Dial images the user picks.
 //!
-//! The Discord and Spotify pictures are small approximations drawn for this
-//! app. They are not the companies' logo files. Custom icons are PNG files
-//! scaled with nearest-neighbor so the pixels stay sharp.
+//! Nothing is bundled. A stored name from an older config, such as
+//! `discord`, `spotify`, or `red_portrait`, is treated as no image.
+//! PNG and JPEG files use the `file:` prefix.
 
-use crate::config::SlotTarget;
 use image::imageops::FilterType;
 use image::GenericImageView;
 
 pub const NONE: &str = "none";
-pub const DISCORD: &str = "discord";
-pub const SPOTIFY: &str = "spotify";
-pub const RED_PORTRAIT: &str = "red_portrait";
 pub const FILE_PREFIX: &str = "file:";
-
-pub const BUILTINS: [&str; 3] = [DISCORD, SPOTIFY, RED_PORTRAIT];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sprite {
@@ -24,20 +18,12 @@ pub struct Sprite {
 }
 
 /// Turn a stored icon string into something we can draw.
-/// Built-ins succeed. A custom file returns the load error instead of hiding it.
+/// A user file returns the load error instead of hiding it.
+/// An old built-in name is no image, not an error.
 pub fn load_sprite(icon: &str) -> Result<Option<Sprite>, String> {
     let icon = icon.trim();
     if icon.is_empty() || icon.eq_ignore_ascii_case(NONE) {
         return Ok(None);
-    }
-    if icon.eq_ignore_ascii_case(DISCORD) {
-        return Ok(Some(bitmap(DISCORD_ROWS, [110, 126, 232, 255])));
-    }
-    if icon.eq_ignore_ascii_case(SPOTIFY) {
-        return Ok(Some(bitmap(SPOTIFY_ROWS, [61, 186, 110, 255])));
-    }
-    if icon.eq_ignore_ascii_case(RED_PORTRAIT) {
-        return Ok(Some(red_portrait()));
     }
     if let Some(path) = icon.strip_prefix(FILE_PREFIX) {
         let path = clean_user_path(path);
@@ -137,19 +123,11 @@ pub fn import_cover(
     Ok(dest)
 }
 
+/// Keep `none` and a user file. Any other name, including old built-ins, is no image.
 pub fn normalize_icon_name(icon: &str) -> String {
     let icon = icon.trim();
     if icon.is_empty() || icon.eq_ignore_ascii_case(NONE) {
         return NONE.to_string();
-    }
-    if icon.eq_ignore_ascii_case(DISCORD) {
-        return DISCORD.to_string();
-    }
-    if icon.eq_ignore_ascii_case(SPOTIFY) {
-        return SPOTIFY.to_string();
-    }
-    if icon.eq_ignore_ascii_case(RED_PORTRAIT) {
-        return RED_PORTRAIT.to_string();
     }
     if let Some(path) = icon.strip_prefix(FILE_PREFIX) {
         let path = clean_user_path(path);
@@ -159,57 +137,6 @@ pub fn normalize_icon_name(icon: &str) -> String {
         return format!("{FILE_PREFIX}{path}");
     }
     NONE.to_string()
-}
-
-fn red_portrait() -> Sprite {
-    let image = image::load_from_memory(include_bytes!("icons/red_portrait_32.png"))
-        .expect("built-in red portrait");
-    let rgba = image.to_rgba8();
-    Sprite {
-        width: rgba.width(),
-        height: rgba.height(),
-        rgba: rgba.into_raw(),
-    }
-}
-
-/// Used only when an older config has no icon field. A saved `none` stays none.
-pub fn infer_icon(label: &str, targets: &[SlotTarget]) -> Option<&'static str> {
-    let mut haystack = label.to_ascii_lowercase();
-    for target in targets {
-        if let SlotTarget::Application { exe, name } = target {
-            haystack.push(' ');
-            haystack.push_str(&exe.to_ascii_lowercase());
-            haystack.push(' ');
-            haystack.push_str(&name.to_ascii_lowercase());
-        }
-    }
-    if haystack.contains("discord") {
-        Some(DISCORD)
-    } else if haystack.contains("spotify") {
-        Some(SPOTIFY)
-    } else {
-        None
-    }
-}
-
-fn bitmap(rows: [&str; 16], color: [u8; 4]) -> Sprite {
-    let mut rgba = Vec::with_capacity(16 * 16 * 4);
-    for row in rows {
-        let chars: Vec<char> = row.chars().collect();
-        for col in 0..16 {
-            let on = chars.get(col).copied().unwrap_or('.') == '#';
-            if on {
-                rgba.extend_from_slice(&color);
-            } else {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            }
-        }
-    }
-    Sprite {
-        width: 16,
-        height: 16,
-        rgba,
-    }
 }
 
 fn load_image_file(path: &std::path::Path) -> Result<Sprite, String> {
@@ -249,77 +176,27 @@ fn save_sprite_png(sprite: &Sprite, dest: &std::path::Path) -> Result<(), String
         .map_err(|err| format!("Could not save the icon copy: {err}"))
 }
 
-/// Chat-blob approximation. Not the Discord logo.
-const DISCORD_ROWS: [&str; 16] = [
-    "................",
-    "....########....",
-    "...##########...",
-    "..############..",
-    "..###..##..###..",
-    "..###..##..###..",
-    "..############..",
-    "..############..",
-    "..###......###..",
-    "...###....###...",
-    "....########....",
-    ".....######.....",
-    ".......##.......",
-    "................",
-    "................",
-    "................",
-];
-
-/// Green disc with three short marks. Not the Spotify logo.
-const SPOTIFY_ROWS: [&str; 16] = [
-    "................",
-    "....########....",
-    "..############..",
-    ".#####..##.###..",
-    ".####..####.##..",
-    ".###..######.#..",
-    ".###.########.#.",
-    ".###.########.#.",
-    ".###..######.#..",
-    ".####..####.##..",
-    ".#####..##.###..",
-    "..############..",
-    "....########....",
-    "................",
-    "................",
-    "................",
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn builtins_are_distinct_and_crisp_bitmaps() {
-        let discord = sprite_for(DISCORD).unwrap();
-        let spotify = sprite_for(SPOTIFY).unwrap();
-        assert_eq!(discord.width, 16);
-        assert_eq!(spotify.height, 16);
-        assert_ne!(discord.rgba, spotify.rgba);
-        assert!(discord.rgba.iter().any(|b| *b != 0));
-        assert!(sprite_for(NONE).is_none());
-        assert!(sprite_for("nope").is_none());
-    }
-
-    #[test]
-    fn names_match_apps_only_when_the_field_was_missing() {
-        assert_eq!(
-            infer_icon(
-                "Discord",
-                &[SlotTarget::Application {
-                    exe: "discord.exe".into(),
-                    name: "Discord".into(),
-                }]
-            ),
-            Some(DISCORD)
-        );
-        assert_eq!(infer_icon("Music", &[]), None);
-        assert_eq!(infer_icon("Spotify", &[]), Some(SPOTIFY));
-        assert_eq!(normalize_icon_name("  Discord "), DISCORD);
+    fn old_builtin_names_are_no_icon() {
+        for name in [
+            "",
+            "none",
+            "discord",
+            "Discord",
+            "spotify",
+            "SPOTIFY",
+            "red_portrait",
+            "Red Portrait",
+            "nope",
+        ] {
+            assert!(sprite_for(name).is_none(), "{name}");
+            assert_eq!(normalize_icon_name(name), NONE, "{name}");
+        }
+        assert!(load_sprite("discord").unwrap().is_none());
         assert_eq!(normalize_icon_name("file:"), "file:");
         assert_eq!(
             normalize_icon_name("file:C:/icons/game.png"),
@@ -333,12 +210,6 @@ mod tests {
             clean_user_path(r#"  file:"C:\Users\a\icon.png"  "#),
             r"C:\Users\a\icon.png"
         );
-        let portrait = sprite_for(RED_PORTRAIT).unwrap();
-        assert_eq!((portrait.width, portrait.height), (32, 32));
-        assert!(portrait
-            .rgba
-            .chunks(4)
-            .any(|px| px[0] > 80 && px[0] > px[2]));
     }
 
     #[test]
@@ -374,7 +245,7 @@ mod tests {
         );
         assert!(
             sprite.rgba.chunks(4).any(|pixel| pixel == [255, 0, 0, 255]),
-            "nearest-neighbor scale should keep the solid red corner"
+            "the solid red corner should stay"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

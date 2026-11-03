@@ -509,53 +509,32 @@ impl BeacnApp {
                     );
                 }
                 ui.label(RichText::new("Screen icon").size(11.0));
-                let current = icon_label(&slot.icon);
-                let mut picked = current.to_string();
-                ComboBox::from_id_salt(("icon", index))
-                    .selected_text(current)
-                    .show_ui(ui, |ui| {
-                        for choice in ["None", "Discord", "Spotify", "Red Portrait", "Custom image"]
-                        {
-                            ui.selectable_value(&mut picked, choice.to_string(), choice);
-                        }
-                    });
-                if picked != current {
-                    let stored = match picked.as_str() {
-                        "Discord" => crate::icons::DISCORD.to_string(),
-                        "Spotify" => crate::icons::SPOTIFY.to_string(),
-                        "Red Portrait" => crate::icons::RED_PORTRAIT.to_string(),
-                        "Custom image" => slot
-                            .icon
-                            .strip_prefix(crate::icons::FILE_PREFIX)
-                            .map(|path| format!("{}{path}", crate::icons::FILE_PREFIX))
-                            .filter(|value| value.len() > crate::icons::FILE_PREFIX.len())
-                            .unwrap_or_else(|| crate::icons::FILE_PREFIX.to_string()),
-                        _ => crate::icons::NONE.to_string(),
-                    };
-                    self.engine.set_icon(index, stored);
-                    self.icon_drafts.remove(&index);
-                    self.dirty = true;
-                }
-                if current == "Custom image" || slot.icon.starts_with(crate::icons::FILE_PREFIX) {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Choose image...").clicked() {
-                            let start =
-                                icon_picker_start(&self.engine.config.settings.last_icon_dir);
-                            if let Some(path) = pick_image_file(&start) {
-                                if let Some(folder) = path.parent() {
-                                    if folder != config::config_dir().join("icons") {
-                                        self.engine.set_last_icon_dir(folder);
-                                    }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Choose image...").clicked() {
+                        let start = icon_picker_start(&self.engine.config.settings.last_icon_dir);
+                        if let Some(path) = pick_image_file(&start) {
+                            if let Some(folder) = path.parent() {
+                                if folder != config::config_dir().join("icons") {
+                                    self.engine.set_last_icon_dir(folder);
                                 }
-                                self.engine.import_icon(index, &path.display().to_string());
-                                self.icon_drafts.remove(&index);
-                                self.dirty = true;
                             }
+                            self.engine.import_icon(index, &path.display().to_string());
+                            self.icon_drafts.remove(&index);
+                            self.dirty = true;
                         }
-                        ui.label(size_caption(
-                            &config::ScreenLayout::NowPlaying.recommended_size(),
-                        ));
-                    });
+                    }
+                    if slot.icon.starts_with(crate::icons::FILE_PREFIX)
+                        && ui.button("Clear").clicked()
+                    {
+                        self.engine.set_icon(index, crate::icons::NONE.to_string());
+                        self.icon_drafts.remove(&index);
+                        self.dirty = true;
+                    }
+                    ui.label(size_caption(
+                        &config::ScreenLayout::NowPlaying.recommended_size(),
+                    ));
+                });
+                if slot.icon.starts_with(crate::icons::FILE_PREFIX) {
                     let stored_path = slot
                         .icon
                         .strip_prefix(crate::icons::FILE_PREFIX)
@@ -578,6 +557,12 @@ impl BeacnApp {
                         self.icon_drafts.remove(&index);
                         self.dirty = true;
                     }
+                } else {
+                    ui.label(
+                        RichText::new("No image yet. Pick a PNG or JPG.")
+                            .size(13.0)
+                            .color(text_secondary()),
+                    );
                 }
                 if self.engine.config.settings.screen_layout == config::ScreenLayout::Banner {
                     ui.label(RichText::new("Banner").size(12.0).color(text_secondary()));
@@ -613,11 +598,12 @@ impl BeacnApp {
                         ));
                     });
                     if slot.banner.is_empty() {
-                        ui.label(
-                            RichText::new("No banner yet. This dial’s icon is used instead.")
-                                .size(13.0)
-                                .color(text_secondary()),
-                        );
+                        let note = if slot.icon.starts_with(crate::icons::FILE_PREFIX) {
+                            "No banner yet. This dial’s image is used instead."
+                        } else {
+                            "No banner yet. The column stays plain until you pick one."
+                        };
+                        ui.label(RichText::new(note).size(13.0).color(text_secondary()));
                     }
                 }
                 if let Some((is_error, text)) = self.engine.icon_notes.get(&index) {
@@ -1013,7 +999,7 @@ fn layout_hint(layout: config::ScreenLayout) -> &'static str {
             "One picture fills the screen. Names and volumes sit on top of it."
         }
         config::ScreenLayout::Banner => {
-            "Each dial uses a tall picture. Without one, its icon is scaled up sharp."
+            "Each dial uses a tall picture you choose. Without one, its image is used. With neither, the column stays plain."
         }
     }
 }
@@ -1102,20 +1088,6 @@ fn pick_image_file(start: &std::path::Path) -> Option<std::path::PathBuf> {
         )
         .add_filter("All files", &["*"])
         .pick_file()
-}
-
-fn icon_label(icon: &str) -> &'static str {
-    if icon == crate::icons::DISCORD {
-        "Discord"
-    } else if icon == crate::icons::SPOTIFY {
-        "Spotify"
-    } else if icon == crate::icons::RED_PORTRAIT {
-        "Red Portrait"
-    } else if icon.starts_with(crate::icons::FILE_PREFIX) {
-        "Custom image"
-    } else {
-        "None"
-    }
 }
 
 fn addable_targets(sessions: &[LiveSession], existing: &[SlotTarget]) -> Vec<SlotTarget> {

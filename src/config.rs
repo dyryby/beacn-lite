@@ -165,7 +165,7 @@ pub struct Slot {
     /// `#RRGGBB`.
     #[serde(default = "default_color")]
     pub color: String,
-    /// `none`, `discord`, `spotify`, or `file:<path>`.
+    /// `none`, or `file:<path>` for an image the user picked.
     #[serde(default = "default_icon")]
     pub icon: String,
     /// Optional tall image for Banner mode. Empty uses the dial icon.
@@ -349,7 +349,7 @@ fn default_slots() -> Vec<Slot> {
             volume: 70,
             muted: false,
             color: "#7b84ff".into(),
-            icon: crate::icons::DISCORD.into(),
+            icon: default_icon(),
             banner: String::new(),
         },
         Slot {
@@ -361,7 +361,7 @@ fn default_slots() -> Vec<Slot> {
             volume: 60,
             muted: false,
             color: "#3dba6e".into(),
-            icon: crate::icons::SPOTIFY.into(),
+            icon: default_icon(),
             banner: String::new(),
         },
     ]
@@ -500,14 +500,7 @@ fn sanitize_targets(slot: &mut Slot) -> bool {
     if slot.targets != cleaned {
         slot.targets = cleaned;
     }
-    let icon = if slot.icon.trim().is_empty() {
-        changed = true;
-        crate::icons::infer_icon(&slot.label, &slot.targets)
-            .unwrap_or(crate::icons::NONE)
-            .to_string()
-    } else {
-        crate::icons::normalize_icon_name(&slot.icon)
-    };
+    let icon = crate::icons::normalize_icon_name(&slot.icon);
     if slot.icon != icon {
         slot.icon = icon;
         changed = true;
@@ -918,7 +911,7 @@ mod tests {
             LoadOutcome::Loaded { config, repaired } => {
                 assert!(
                     repaired,
-                    "filling icons and the targets list should save back"
+                    "filling the targets list should save back"
                 );
                 config
             }
@@ -929,8 +922,8 @@ mod tests {
         assert_eq!(slots[0].targets, vec![SlotTarget::Master]);
         assert!(slots[1].targets.is_empty());
         assert_eq!(slots[1].volume, 100);
-        assert_eq!(slots[2].icon, "discord");
-        assert_eq!(slots[3].icon, "spotify");
+        assert_eq!(slots[2].icon, "none");
+        assert_eq!(slots[3].icon, "none");
         assert!(slots[3].muted);
         assert_eq!(slots[2].targets[0].key(), "app:discord.exe");
         save(&path, &config).unwrap();
@@ -943,7 +936,7 @@ mod tests {
         );
         assert_eq!(discord["targets"][0]["exe"], "discord.exe");
         assert_eq!(discord["volume"], 100);
-        assert_eq!(discord["icon"], "discord");
+        assert_eq!(discord["icon"], "none");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1046,7 +1039,7 @@ mod tests {
         assert_eq!(slot.volume, 42);
         assert!(slot.muted);
         assert_eq!(slot.color, "#112233");
-        assert_eq!(slot.icon, "discord");
+        assert_eq!(slot.icon, "none");
         assert_eq!(slot.banner, "C:/art/col.jpg");
         assert_eq!(slot.label, "MASTER");
         save(&path, &config).unwrap();
@@ -1055,6 +1048,67 @@ mod tests {
         assert_eq!(saved["settings"]["screen_layout"], "now_playing");
         assert_eq!(saved["settings"]["display_brightness"], 55);
         assert_eq!(saved["profiles"][0]["slots"][0]["volume"], 42);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn builtin_icon_names_load_as_none_and_keep_the_rest() {
+        let dir = scratch_dir();
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r##"{
+                "version": 1,
+                "active_model": "mix_create",
+                "settings": {
+                    "start_on_login": true,
+                    "volume_step_percent": 4,
+                    "display_brightness": 33,
+                    "button_brightness": 9,
+                    "dim_after_secs": 30,
+                    "screen_off_after_secs": 600,
+                    "screen_layout": "banner"
+                },
+                "profiles": [{
+                    "model": "mix_create",
+                    "slots": [
+                        {"label": "Chat", "volume": 15, "muted": true, "color": "#112233", "icon": "discord", "banner": "C:/art/a.jpg", "targets": [{"kind": "application", "exe": "discord.exe", "name": "Discord"}]},
+                        {"label": "Music", "volume": 61, "muted": false, "color": "#3dba6e", "icon": "spotify"},
+                        {"label": "Face", "volume": 7, "muted": false, "color": "#aa3344", "icon": "red_portrait"},
+                        {"label": "Mine", "volume": 88, "muted": false, "color": "#445566", "icon": "file:C:/icons/mine.png"}
+                    ]
+                }]
+            }"##,
+        )
+        .unwrap();
+        let config = match load(&path).unwrap() {
+            LoadOutcome::Loaded { config, repaired } => {
+                assert!(repaired);
+                config
+            }
+            other => panic!("built-in icon names should load, got {other:?}"),
+        };
+        assert!(config.settings.start_on_login);
+        assert_eq!(config.settings.volume_step_percent, 4);
+        assert_eq!(config.settings.display_brightness, 33);
+        assert_eq!(config.settings.dim_after_secs, 30);
+        assert_eq!(config.settings.screen_off_after_secs, 600);
+        assert_eq!(config.settings.screen_layout, ScreenLayout::Banner);
+        assert_eq!(config.active_model, DeviceModel::MixCreate);
+        let slots = &config.profile(DeviceModel::MixCreate).slots;
+        assert_eq!(slots[0].icon, "none");
+        assert_eq!(slots[0].volume, 15);
+        assert!(slots[0].muted);
+        assert_eq!(slots[0].color, "#112233");
+        assert_eq!(slots[0].banner, "C:/art/a.jpg");
+        assert_eq!(slots[0].label, "Chat");
+        assert_eq!(slots[0].targets[0].key(), "app:discord.exe");
+        assert_eq!(slots[1].icon, "none");
+        assert_eq!(slots[1].volume, 61);
+        assert_eq!(slots[2].icon, "none");
+        assert_eq!(slots[2].volume, 7);
+        assert_eq!(slots[3].icon, "file:C:/icons/mine.png");
+        assert_eq!(slots[3].volume, 88);
         let _ = fs::remove_dir_all(dir);
     }
 

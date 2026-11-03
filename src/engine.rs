@@ -275,11 +275,6 @@ impl Engine {
             if slot.targets.len() >= 8 {
                 return;
             }
-            if slot.icon == crate::icons::NONE {
-                if let Some(guess) = crate::icons::infer_icon(&slot.label, &[target.clone()]) {
-                    slot.icon = guess.to_string();
-                }
-            }
             slot.targets.push(target);
         }
         self.applied.clear();

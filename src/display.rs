@@ -173,6 +173,8 @@ pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, St
             fill_rect(&mut image, art_x, NP_COLOR_Y, NP_SQUARE, NP_COLOR_H, stripe);
             if let Some(icon) = icon.as_ref() {
                 draw_dial_square(&mut image, art_x, NP_ICON_TOP, icon);
+            } else {
+                draw_icon_placeholder(&mut image, art_x, NP_ICON_TOP, NP_SQUARE);
             }
             draw_text_centered(
                 &mut image,
@@ -648,6 +650,31 @@ fn draw_text_centered(
     draw_text(image, x, y, text, scale, color);
 }
 
+/// Flat square with a small dot, used until the user picks an image.
+fn draw_icon_placeholder(image: &mut RgbImage, x: u32, y: u32, size: u32) {
+    let fill = [32, 34, 40];
+    let edge = [58, 62, 72];
+    fill_rect(image, x, y, size, size, fill);
+    fill_rect(image, x, y, size, 2, edge);
+    fill_rect(image, x, y + size.saturating_sub(2), size, 2, edge);
+    fill_rect(image, x, y, 2, size, edge);
+    fill_rect(image, x + size.saturating_sub(2), y, 2, size, edge);
+    let cx = x + size / 2;
+    let cy = y + size / 2;
+    let radius = (size / 10).max(4);
+    let (width, height) = image.dimensions();
+    let r2 = (radius as i32) * (radius as i32);
+    for row in cy.saturating_sub(radius)..cy.saturating_add(radius).min(height) {
+        for col in cx.saturating_sub(radius)..cx.saturating_add(radius).min(width) {
+            let dx = col as i32 - cx as i32;
+            let dy = row as i32 - cy as i32;
+            if dx * dx + dy * dy <= r2 {
+                image.put_pixel(col, row, Rgb([90, 96, 108]));
+            }
+        }
+    }
+}
+
 /// Pixel art (32×32 and smaller) stays blocky and is centered in the square.
 /// A larger picture is cropped to fill the square with smooth scaling.
 fn draw_dial_square(image: &mut RgbImage, x: u32, y: u32, sprite: &Sprite) {
@@ -945,7 +972,11 @@ mod tests {
                 muted: false,
                 color: [123, 132, 255],
                 assigned: true,
-                icon: crate::icons::sprite_for(crate::icons::DISCORD),
+                icon: Some(Sprite {
+                    width: 2,
+                    height: 2,
+                    rgba: vec![20, 220, 40, 255, 20, 220, 40, 255, 20, 220, 40, 255, 20, 220, 40, 255],
+                }),
                 banner: None,
             },
         ];
@@ -959,10 +990,31 @@ mod tests {
             "the title bar should be gone, pixel was {top:?}"
         );
         assert!(
-            decoded
-                .pixels()
-                .any(|pixel| pixel[2] > 180 && pixel[2] > pixel[0]),
-            "discord icon pixels should survive jpeg"
+            decoded.pixels().any(|pixel| {
+                pixel[1] > 180 && pixel[1] > pixel[0] + 40 && pixel[1] > pixel[2] + 40
+            }),
+            "a picked image's pixels should survive jpeg"
+        );
+        let plain = render_jpeg(
+            DeviceModel::Mix,
+            0,
+            1,
+            &[DialView {
+                label: "Empty".into(),
+                volume: 10,
+                muted: false,
+                color: [208, 138, 58],
+                assigned: true,
+                icon: None,
+                banner: None,
+            }],
+        )
+        .unwrap();
+        let plain_px = image::load_from_memory(&plain).unwrap().to_rgb8();
+        let mark = plain_px.get_pixel(24 + NP_SQUARE / 2, NP_ICON_TOP + NP_SQUARE / 2);
+        assert!(
+            mark[0] > 70 && (mark[0] as i16 - mark[2] as i16).abs() < 30,
+            "an empty dial draws a neutral placeholder, pixel was {mark:?}"
         );
         assert!(glyph(' ').unwrap().iter().all(|row| *row == 0));
         assert!(glyph('8').unwrap().iter().any(|row| *row != 0));
