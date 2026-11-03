@@ -47,6 +47,33 @@ pub struct Settings {
     /// Last folder used by the icon file dialog. Empty means Pictures.
     #[serde(default)]
     pub last_icon_dir: String,
+    /// How the hardware screen is drawn. Missing on old files means Classic.
+    #[serde(default)]
+    pub screen_layout: ScreenLayout,
+    /// Copied background used by Big Picture mode.
+    #[serde(default)]
+    pub big_picture_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenLayout {
+    #[default]
+    Classic,
+    BigPicture,
+    Banner,
+    NowPlaying,
+}
+
+impl ScreenLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::BigPicture => "Big Picture",
+            Self::Banner => "Banner",
+            Self::NowPlaying => "Now Playing",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +147,9 @@ pub struct Slot {
     /// `none`, `discord`, `spotify`, or `file:<path>`.
     #[serde(default = "default_icon")]
     pub icon: String,
+    /// Optional tall image for Banner mode. Empty uses the dial icon.
+    #[serde(default)]
+    pub banner: String,
 }
 
 impl Slot {
@@ -147,6 +177,8 @@ impl<'de> Deserialize<'de> for Slot {
             color: String,
             #[serde(default)]
             icon: String,
+            #[serde(default)]
+            banner: String,
         }
         let raw = Raw::deserialize(deserializer)?;
         let mut targets: Vec<SlotTarget> = raw
@@ -168,6 +200,7 @@ impl<'de> Deserialize<'de> for Slot {
             muted: raw.muted,
             color: raw.color,
             icon: raw.icon,
+            banner: raw.banner,
         })
     }
 }
@@ -210,6 +243,8 @@ impl Default for Settings {
             dim_after_secs: default_dim(),
             screen_off_after_secs: 0,
             last_icon_dir: String::new(),
+            screen_layout: ScreenLayout::Classic,
+            big_picture_path: String::new(),
         }
     }
 }
@@ -273,6 +308,7 @@ fn default_slots() -> Vec<Slot> {
             muted: false,
             color: "#d08a3a".into(),
             icon: default_icon(),
+            banner: String::new(),
         },
         Slot {
             label: "Game".into(),
@@ -281,6 +317,7 @@ fn default_slots() -> Vec<Slot> {
             muted: false,
             color: "#c46b5a".into(),
             icon: default_icon(),
+            banner: String::new(),
         },
         Slot {
             label: "Discord".into(),
@@ -292,6 +329,7 @@ fn default_slots() -> Vec<Slot> {
             muted: false,
             color: "#7b84ff".into(),
             icon: crate::icons::DISCORD.into(),
+            banner: String::new(),
         },
         Slot {
             label: "Spotify".into(),
@@ -303,6 +341,7 @@ fn default_slots() -> Vec<Slot> {
             muted: false,
             color: "#3dba6e".into(),
             icon: crate::icons::SPOTIFY.into(),
+            banner: String::new(),
         },
     ]
 }
@@ -884,6 +923,53 @@ mod tests {
         assert_eq!(discord["targets"][0]["exe"], "discord.exe");
         assert_eq!(discord["volume"], 100);
         assert_eq!(discord["icon"], "discord");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_screen_layout_stays_classic_and_keeps_levels() {
+        let dir = scratch_dir();
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r##"{
+                "version": 1,
+                "settings": {"volume_step_percent": 3, "display_brightness": 55, "button_brightness": 4, "dim_after_secs": 60, "screen_off_after_secs": 0},
+                "profiles": [{
+                    "model": "mix",
+                    "slots": [{"label": "MASTER", "target": {"kind": "master"}, "volume": 42, "muted": false, "color": "#112233"}]
+                }]
+            }"##,
+        )
+        .unwrap();
+        match load(&path).unwrap() {
+            LoadOutcome::Loaded { config, .. } => {
+                assert_eq!(config.settings.screen_layout, ScreenLayout::Classic);
+                assert!(config.settings.big_picture_path.is_empty());
+                let slot = &config.profile(DeviceModel::Mix).slots[0];
+                assert_eq!(slot.volume, 42);
+                assert!(slot.banner.is_empty());
+                assert_eq!(config.settings.display_brightness, 55);
+                assert_eq!(config.settings.dim_after_secs, 60);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut config = AppConfig::default();
+        config.settings.screen_layout = ScreenLayout::BigPicture;
+        config.settings.big_picture_path = "C:/art/wide.jpg".into();
+        config.profile_mut(DeviceModel::Mix).slots[0].banner = "C:/art/col.jpg".into();
+        save(&path, &config).unwrap();
+        match load(&path).unwrap() {
+            LoadOutcome::Loaded { config: loaded, .. } => {
+                assert_eq!(loaded.settings.screen_layout, ScreenLayout::BigPicture);
+                assert_eq!(loaded.settings.big_picture_path, "C:/art/wide.jpg");
+                assert_eq!(
+                    loaded.profile(DeviceModel::Mix).slots[0].banner,
+                    "C:/art/col.jpg"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

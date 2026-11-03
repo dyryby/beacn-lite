@@ -341,6 +341,7 @@ impl Engine {
             muted: false,
             color: "#8a8f98".into(),
             icon: crate::icons::NONE.into(),
+            banner: String::new(),
         });
         self.persist();
     }
@@ -387,6 +388,23 @@ impl Engine {
 
     pub fn set_last_icon_dir(&mut self, dir: &std::path::Path) {
         self.config.settings.last_icon_dir = dir.display().to_string();
+        self.persist();
+    }
+
+    pub fn set_screen_layout(&mut self, layout: crate::config::ScreenLayout) {
+        self.config.settings.screen_layout = layout;
+        self.persist();
+    }
+
+    pub fn set_big_picture_path(&mut self, path: String) {
+        self.config.settings.big_picture_path = path;
+        self.persist();
+    }
+
+    pub fn set_banner(&mut self, index: usize, path: String) {
+        if let Some(slot) = self.slot_mut(index) {
+            slot.banner = path;
+        }
         self.persist();
     }
 

@@ -23,6 +23,8 @@ pub struct BeacnApp {
     dirty: bool,
     quit: bool,
     icon_drafts: HashMap<usize, String>,
+    now_line: String,
+    last_now_playing: Instant,
     #[cfg(windows)]
     tray: Option<WindowsTray>,
 }
@@ -64,6 +66,8 @@ impl BeacnApp {
             dirty: true,
             quit: false,
             icon_drafts: HashMap::new(),
+            now_line: String::new(),
+            last_now_playing: Instant::now() - Duration::from_secs(10),
             #[cfg(windows)]
             tray: None,
         }
@@ -77,6 +81,7 @@ impl eframe::App for BeacnApp {
             self.engine.sync_sessions();
             self.last_sync = Instant::now();
         }
+        self.refresh_now_playing();
         self.publish_device();
         #[cfg(windows)]
         self.pump_tray(ctx);
@@ -151,6 +156,21 @@ impl BeacnApp {
         }
     }
 
+    fn refresh_now_playing(&mut self) {
+        if self.engine.config.settings.screen_layout != config::ScreenLayout::NowPlaying {
+            return;
+        }
+        if self.last_now_playing.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_now_playing = Instant::now();
+        let line = crate::now_playing::spotify_line();
+        if line != self.now_line {
+            self.now_line = line;
+            self.dirty = true;
+        }
+    }
+
     fn publish_device(&mut self) {
         if self.demo || self.engine.device.is_none() || !self.dirty {
             return;
@@ -163,8 +183,29 @@ impl BeacnApp {
         let page = self.engine.page;
         let pages = self.engine.page_count();
         let model = self.engine.model;
-        let views = dial_views(&self.engine);
-        let frame = display::render_jpeg(model, page, pages, &views).ok();
+        let views = dial_views(&self.engine, settings.screen_layout);
+        let background = load_background(&settings.big_picture_path);
+        let now_playing = if settings.screen_layout == config::ScreenLayout::NowPlaying {
+            if self.now_line.is_empty() {
+                "Nothing playing"
+            } else {
+                self.now_line.as_str()
+            }
+        } else {
+            ""
+        };
+        let frame = display::render_scene(
+            model,
+            &display::Scene {
+                layout: settings.screen_layout,
+                page,
+                pages,
+                dials: &views,
+                background: background.as_ref(),
+                now_playing,
+            },
+        )
+        .ok();
         let mut desired = usb::lock_desired(&self.usb.desired);
         desired.leds = leds;
         desired.display_brightness = settings.display_brightness;
@@ -567,6 +608,62 @@ impl BeacnApp {
                         .strong()
                         .color(text_primary()),
                 );
+                let layout = self.engine.config.settings.screen_layout;
+                let mut picked = layout;
+                ComboBox::from_id_salt("screen-layout")
+                    .selected_text(layout.label())
+                    .show_ui(ui, |ui| {
+                        for choice in [
+                            config::ScreenLayout::Classic,
+                            config::ScreenLayout::BigPicture,
+                            config::ScreenLayout::Banner,
+                            config::ScreenLayout::NowPlaying,
+                        ] {
+                            ui.selectable_value(&mut picked, choice, choice.label());
+                        }
+                    });
+                if picked != layout {
+                    self.engine.set_screen_layout(picked);
+                    self.last_now_playing = Instant::now() - Duration::from_secs(10);
+                    self.dirty = true;
+                }
+                ui.label(
+                    RichText::new(layout_hint(picked))
+                        .size(13.0)
+                        .color(text_secondary()),
+                );
+                if picked == config::ScreenLayout::BigPicture {
+                    if ui.button("Choose background...").clicked() {
+                        let start =
+                            icon_picker_start(&self.engine.config.settings.last_icon_dir);
+                        if let Some(path) = pick_image_file(&start) {
+                            if let Some(folder) = path.parent() {
+                                self.engine.set_last_icon_dir(folder);
+                            }
+                            match crate::icons::import_cover(
+                                &path.display().to_string(),
+                                800,
+                                480,
+                                "backgrounds",
+                            ) {
+                                Ok(stored) => {
+                                    self.engine.set_big_picture_path(stored.display().to_string());
+                                    self.dirty = true;
+                                }
+                                Err(err) => {
+                                    self.engine.config_note = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if self.engine.config.settings.big_picture_path.is_empty() {
+                        ui.label(
+                            RichText::new("No background yet. The dials still show on a dark screen.")
+                                .size(13.0)
+                                .color(text_secondary()),
+                        );
+                    }
+                }
                 let mut display = self.engine.config.settings.display_brightness;
                 if ui
                     .add(Slider::new(&mut display, 1..=100).text("screen brightness"))
@@ -782,12 +879,20 @@ fn device_line(device: &ConnectedDevice) -> String {
     )
 }
 
-fn dial_views(engine: &Engine) -> Vec<DialView> {
+fn dial_views(engine: &Engine, layout: config::ScreenLayout) -> Vec<DialView> {
     let start = engine.page * 4;
     (0..4)
         .filter_map(|offset| {
             let slot = engine.slots().get(start + offset)?;
             let [r, g, b] = config::parse_color(&slot.color);
+            let banner = if layout == config::ScreenLayout::Banner && !slot.banner.is_empty() {
+                image::open(&slot.banner).ok().map(|image| {
+                    let rgb = display::cover_crop(&image, 200, 320);
+                    sprite_from_rgb(&rgb)
+                })
+            } else {
+                None
+            };
             Some(DialView {
                 label: slot.label.clone(),
                 volume: slot.volume,
@@ -795,9 +900,48 @@ fn dial_views(engine: &Engine) -> Vec<DialView> {
                 color: [r, g, b],
                 assigned: slot.assigned(),
                 icon: crate::icons::sprite_for(&slot.icon),
+                banner,
             })
         })
         .collect()
+}
+
+fn sprite_from_rgb(image: &image::RgbImage) -> crate::icons::Sprite {
+    let mut rgba = Vec::with_capacity((image.width() * image.height() * 4) as usize);
+    for pixel in image.pixels() {
+        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+    }
+    crate::icons::Sprite {
+        width: image.width(),
+        height: image.height(),
+        rgba,
+    }
+}
+
+fn load_background(path: &str) -> Option<image::RgbImage> {
+    if path.is_empty() {
+        return None;
+    }
+    image::open(path)
+        .ok()
+        .map(|image| display::cover_crop(&image, 800, 480))
+}
+
+fn layout_hint(layout: config::ScreenLayout) -> &'static str {
+    match layout {
+        config::ScreenLayout::Classic => {
+            "Color bar, icon, name, and level. This is the layout you have now."
+        }
+        config::ScreenLayout::BigPicture => {
+            "One picture fills the screen. Names and volumes sit on top of it."
+        }
+        config::ScreenLayout::Banner => {
+            "Each dial uses a tall picture. Without one, its icon is scaled up sharp."
+        }
+        config::ScreenLayout::NowPlaying => {
+            "Classic layout, plus the song Spotify is playing. No Spotify login."
+        }
+    }
 }
 
 const DIM_CHOICES: &[(u16, &str)] = &[

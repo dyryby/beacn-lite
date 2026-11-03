@@ -94,6 +94,48 @@ pub fn import_user_icon(raw: &str) -> Result<std::path::PathBuf, String> {
     Ok(dest)
 }
 
+/// Copy a picture for the hardware screen, cropped to `width` by `height`.
+/// Unlike dial icons, this is not squashed to 32×32.
+pub fn import_cover(
+    raw: &str,
+    width: u32,
+    height: u32,
+    folder: &str,
+) -> Result<std::path::PathBuf, String> {
+    let path = clean_user_path(raw);
+    if path.is_empty() {
+        return Err("Choose an image, or paste a path without extra quotes.".into());
+    }
+    let source = std::path::PathBuf::from(&path);
+    if !source.is_file() {
+        return Err(format!("Can't find that file: {path}"));
+    }
+    let bytes = std::fs::read(&source).map_err(|err| format!("Can't read {path}: {err}"))?;
+    let image = image::load_from_memory(&bytes)
+        .map_err(|err| format!("That file isn't a PNG or JPEG this app can read ({err})."))?;
+    let covered = crate::display::cover_crop(&image, width, height);
+    let dir = crate::config::config_dir().join(folder);
+    std::fs::create_dir_all(&dir).map_err(|err| format!("Can't create the image folder: {err}"))?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::{Hash, Hasher};
+    bytes.hash(&mut hasher);
+    let dest = dir.join(format!("{:016x}.jpg", hasher.finish()));
+    if !dest.exists() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+            .encode(
+                covered.as_raw(),
+                covered.width(),
+                covered.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|err| format!("Could not save the screen image: {err}"))?;
+        std::fs::write(&dest, jpeg)
+            .map_err(|err| format!("Could not save the screen image: {err}"))?;
+    }
+    Ok(dest)
+}
+
 pub fn normalize_icon_name(icon: &str) -> String {
     let icon = icon.trim();
     if icon.is_empty() || icon.eq_ignore_ascii_case(NONE) {

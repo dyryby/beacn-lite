@@ -12,6 +12,7 @@ pub mod display;
 pub mod engine;
 pub mod icons;
 pub mod mapping;
+pub mod now_playing;
 pub mod protocol;
 pub mod ui;
 pub mod usb;

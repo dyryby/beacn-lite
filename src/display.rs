@@ -7,7 +7,7 @@
 use crate::icons::Sprite;
 use crate::protocol::{DeviceModel, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use image::codecs::jpeg::JpegEncoder;
-use image::{ExtendedColorType, Rgb, RgbImage};
+use image::{ExtendedColorType, GenericImageView, Rgb, RgbImage};
 
 #[derive(Debug, Clone)]
 pub struct DialView {
@@ -17,6 +17,18 @@ pub struct DialView {
     pub color: [u8; 3],
     pub assigned: bool,
     pub icon: Option<Sprite>,
+    /// Tall column art for Banner mode. Empty means scale the icon instead.
+    pub banner: Option<Sprite>,
+}
+
+pub struct Scene<'a> {
+    pub layout: crate::config::ScreenLayout,
+    pub page: usize,
+    pub pages: usize,
+    pub dials: &'a [DialView],
+    pub background: Option<&'a RgbImage>,
+    /// Empty hides the now-playing strip.
+    pub now_playing: &'a str,
 }
 
 pub fn render_jpeg(
@@ -25,47 +37,57 @@ pub fn render_jpeg(
     pages: usize,
     dials: &[DialView],
 ) -> Result<Vec<u8>, String> {
+    render_scene(
+        model,
+        &Scene {
+            layout: crate::config::ScreenLayout::Classic,
+            page,
+            pages,
+            dials,
+            background: None,
+            now_playing: "",
+        },
+    )
+}
+
+pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, String> {
     let _ = model;
     let mut image = RgbImage::from_pixel(DISPLAY_WIDTH, DISPLAY_HEIGHT, Rgb([18, 19, 22]));
-    let pages = pages.max(1);
+    if scene.layout == crate::config::ScreenLayout::BigPicture {
+        if let Some(background) = scene.background {
+            blit_rgb(&mut image, 0, 0, background);
+        }
+    }
+    let page = scene.page;
+    let pages = scene.pages.max(1);
+    let dials = scene.dials;
     // The old full-width title bar is gone so the four columns can use the
     // whole panel. A page number is drawn only when there is somewhere to go.
     if pages > 1 {
         let mark = format!("{}/{}", page + 1, pages);
-        draw_text(&mut image, DISPLAY_WIDTH - 52, 8, &mark, 2, [150, 146, 138]);
+        draw_text(&mut image, DISPLAY_WIDTH - 52, 8, &mark, 2, [210, 214, 220]);
     }
 
     let columns = 4u32;
     let col_w = DISPLAY_WIDTH / columns;
+    let banner = scene.layout == crate::config::ScreenLayout::Banner;
+    let big = scene.layout == crate::config::ScreenLayout::BigPicture;
     for index in 0..4 {
         let x = index * col_w;
         let view = dials.get(index as usize);
         let stripe = view.map(|d| d.color).unwrap_or([40, 42, 46]);
-        let (label, volume, muted, assigned, icon) = match view {
+        let (label, volume, muted, assigned, icon, art) = match view {
             Some(view) => (
                 view.label.to_ascii_uppercase(),
                 view.volume,
                 view.muted,
                 view.assigned,
                 view.icon.clone(),
+                view.banner.clone(),
             ),
-            None => ("EMPTY".into(), 0, false, false, None),
+            None => ("EMPTY".into(), 0, false, false, None, None),
         };
-
-        // Top to bottom: color bar, icon, centered name, level.
-        fill_rect(&mut image, x + 24, 16, col_w - 48, 10, stripe);
-        let icon_top = 36u32;
-        if let Some(icon) = icon.as_ref() {
-            let scale = icon_scale(icon);
-            let drawn_w = icon.width * scale;
-            let drawn_h = icon.height * scale;
-            let icon_x = x + col_w.saturating_sub(drawn_w) / 2;
-            let icon_y = icon_top + 72u32.saturating_sub(drawn_h) / 2;
-            blit_sprite(&mut image, icon_x, icon_y, icon, scale);
-        }
         let label = clip_chars(&label, 10);
-        draw_text_centered(&mut image, x, col_w, 118, &label, 3, [236, 236, 236]);
-
         let number = if muted {
             "MUTE".to_string()
         } else if !assigned {
@@ -78,18 +100,56 @@ pub fn render_jpeg(
         } else if assigned {
             [244, 244, 244]
         } else {
-            [150, 156, 166]
+            [170, 176, 186]
         };
-        draw_text_centered(&mut image, x, col_w, 168, &number, 8, num_color);
 
-        let bar_x = x + 24;
-        let bar_w = col_w - 48;
-        let bar_y = 400u32;
-        fill_rect(&mut image, bar_x, bar_y, bar_w, 28, [42, 44, 48]);
-        if assigned && !muted {
-            let filled = (u32::from(volume) * bar_w) / 100;
-            fill_rect(&mut image, bar_x, bar_y, filled, 28, stripe);
+        if big {
+            fill_rect(&mut image, x + 16, 12, col_w - 32, 8, stripe);
+            shade(&mut image, x + 8, 150, col_w - 16, 150);
+            draw_text_shadow(&mut image, x, col_w, 168, &label, 3);
+            draw_text_shadow(&mut image, x, col_w, 210, &number, 8);
+        } else if banner {
+            let art_top = 28u32;
+            let art_h = 250u32;
+            if let Some(art) = art.as_ref() {
+                blit_fitted(&mut image, x + 8, art_top, col_w - 16, art_h, art, false);
+            } else if let Some(icon) = icon.as_ref() {
+                blit_fitted(&mut image, x + 8, art_top, col_w - 16, art_h, icon, true);
+            }
+            fill_rect(&mut image, x + 16, 12, col_w - 32, 8, stripe);
+            shade(&mut image, x + 8, 210, col_w - 16, 90);
+            draw_text_shadow(&mut image, x, col_w, 220, &label, 3);
+            draw_text_shadow(&mut image, x, col_w, 252, &number, 6);
+        } else {
+            // Classic, and the top of Now Playing: color bar, icon, centered name, level.
+            fill_rect(&mut image, x + 24, 16, col_w - 48, 10, stripe);
+            let icon_top = 36u32;
+            if let Some(icon) = icon.as_ref() {
+                let scale = icon_scale(icon);
+                let drawn_w = icon.width * scale;
+                let drawn_h = icon.height * scale;
+                let icon_x = x + col_w.saturating_sub(drawn_w) / 2;
+                let icon_y = icon_top + 72u32.saturating_sub(drawn_h) / 2;
+                blit_sprite(&mut image, icon_x, icon_y, icon, scale);
+            }
+            draw_text_centered(&mut image, x, col_w, 118, &label, 3, [236, 236, 236]);
+            draw_text_centered(&mut image, x, col_w, 168, &number, 8, num_color);
+
+            let bar_x = x + 24;
+            let bar_w = col_w - 48;
+            let bar_y = 400u32;
+            fill_rect(&mut image, bar_x, bar_y, bar_w, 28, [42, 44, 48]);
+            if assigned && !muted {
+                let filled = (u32::from(volume) * bar_w) / 100;
+                fill_rect(&mut image, bar_x, bar_y, filled, 28, stripe);
+            }
         }
+    }
+
+    if scene.layout == crate::config::ScreenLayout::NowPlaying && !scene.now_playing.is_empty() {
+        shade(&mut image, 16, 250, DISPLAY_WIDTH - 32, 70);
+        let line = fit_text(scene.now_playing, 42);
+        draw_text_shadow(&mut image, 0, DISPLAY_WIDTH, 270, &line, 3);
     }
 
     let mut jpeg = Vec::new();
@@ -110,6 +170,128 @@ fn clip_chars(text: &str, max: usize) -> String {
 
 fn text_width(text: &str, scale: u32) -> u32 {
     text.chars().count() as u32 * 6 * scale.max(1)
+}
+
+/// Shorten a line so it fits the panel. Long Spotify titles are cut, not
+/// scrolled, so the screen is not redrawn just to animate text.
+pub fn fit_text(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 2 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    let mut shortened: String = chars.into_iter().take(max_chars - 2).collect();
+    shortened.push_str("..");
+    shortened
+}
+
+/// Scale so the image covers `tw` by `th`, then keep the center.
+pub fn cover_crop(image: &image::DynamicImage, tw: u32, th: u32) -> RgbImage {
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 || tw == 0 || th == 0 {
+        return RgbImage::from_pixel(tw.max(1), th.max(1), Rgb([0, 0, 0]));
+    }
+    let scale = (tw as f32 / width as f32).max(th as f32 / height as f32);
+    let scaled_w = ((width as f32) * scale).ceil().max(tw as f32) as u32;
+    let scaled_h = ((height as f32) * scale).ceil().max(th as f32) as u32;
+    let scaled = image.resize(scaled_w, scaled_h, image::imageops::FilterType::Triangle);
+    let x = scaled.width().saturating_sub(tw) / 2;
+    let y = scaled.height().saturating_sub(th) / 2;
+    scaled.crop_imm(x, y, tw, th).to_rgb8()
+}
+
+fn draw_text_shadow(
+    image: &mut RgbImage,
+    column_x: u32,
+    column_w: u32,
+    y: u32,
+    text: &str,
+    scale: u32,
+) {
+    draw_text_centered(image, column_x, column_w, y + 2, text, scale, [0, 0, 0]);
+    draw_text_centered(image, column_x, column_w, y, text, scale, [244, 244, 244]);
+}
+
+fn shade(image: &mut RgbImage, x: u32, y: u32, w: u32, h: u32) {
+    let (width, height) = image.dimensions();
+    for row in y..y.saturating_add(h).min(height) {
+        for col in x..x.saturating_add(w).min(width) {
+            let pixel = image.get_pixel(col, row);
+            image.put_pixel(col, row, Rgb([pixel[0] / 4, pixel[1] / 4, pixel[2] / 4]));
+        }
+    }
+}
+
+fn blit_rgb(image: &mut RgbImage, x: u32, y: u32, source: &RgbImage) {
+    let (width, height) = image.dimensions();
+    for row in 0..source.height() {
+        for col in 0..source.width() {
+            let dest_x = x + col;
+            let dest_y = y + row;
+            if dest_x >= width || dest_y >= height {
+                continue;
+            }
+            image.put_pixel(dest_x, dest_y, *source.get_pixel(col, row));
+        }
+    }
+}
+
+/// Draw `sprite` inside a box. `nearest` keeps icon pixels blocky.
+fn blit_fitted(
+    image: &mut RgbImage,
+    x: u32,
+    y: u32,
+    box_w: u32,
+    box_h: u32,
+    sprite: &Sprite,
+    nearest: bool,
+) {
+    if sprite.width == 0 || sprite.height == 0 || box_w == 0 || box_h == 0 {
+        return;
+    }
+    if nearest {
+        let scale = (box_w / sprite.width).min(box_h / sprite.height).max(1);
+        let drawn_w = sprite.width * scale;
+        let drawn_h = sprite.height * scale;
+        let dest_x = x + box_w.saturating_sub(drawn_w) / 2;
+        let dest_y = y + box_h.saturating_sub(drawn_h) / 2;
+        blit_sprite(image, dest_x, dest_y, sprite, scale);
+        return;
+    }
+    let scale = (box_w as f32 / sprite.width as f32).min(box_h as f32 / sprite.height as f32);
+    let drawn_w = ((sprite.width as f32) * scale).round().max(1.0) as u32;
+    let drawn_h = ((sprite.height as f32) * scale).round().max(1.0) as u32;
+    let dest_x = x + box_w.saturating_sub(drawn_w) / 2;
+    let dest_y = y + box_h.saturating_sub(drawn_h) / 2;
+    for row in 0..drawn_h {
+        for col in 0..drawn_w {
+            let src_x = (col as f32 / scale) as u32;
+            let src_y = (row as f32 / scale) as u32;
+            let src_x = src_x.min(sprite.width - 1);
+            let src_y = src_y.min(sprite.height - 1);
+            let i = ((src_y * sprite.width + src_x) * 4) as usize;
+            let alpha = sprite.rgba.get(i + 3).copied().unwrap_or(0);
+            if alpha < 128 {
+                continue;
+            }
+            let dest_px = dest_x + col;
+            let dest_py = dest_y + row;
+            if dest_px >= image.width() || dest_py >= image.height() {
+                continue;
+            }
+            image.put_pixel(
+                dest_px,
+                dest_py,
+                Rgb([
+                    sprite.rgba[i],
+                    sprite.rgba.get(i + 1).copied().unwrap_or(0),
+                    sprite.rgba.get(i + 2).copied().unwrap_or(0),
+                ]),
+            );
+        }
+    }
 }
 
 fn draw_text_centered(
@@ -322,6 +504,7 @@ mod tests {
                 color: [208, 138, 58],
                 assigned: true,
                 icon: None,
+                banner: None,
             },
             DialView {
                 label: "Chat".into(),
@@ -330,6 +513,7 @@ mod tests {
                 color: [110, 168, 160],
                 assigned: true,
                 icon: None,
+                banner: None,
             },
             DialView {
                 label: "Discord".into(),
@@ -338,6 +522,7 @@ mod tests {
                 color: [123, 132, 255],
                 assigned: true,
                 icon: crate::icons::sprite_for(crate::icons::DISCORD),
+                banner: None,
             },
         ];
         let jpeg = render_jpeg(DeviceModel::Mix, 0, 1, &dials).unwrap();
@@ -357,5 +542,18 @@ mod tests {
         );
         assert!(glyph(' ').iter().all(|row| *row == 0));
         assert!(glyph('8').iter().any(|row| *row != 0));
+        assert_eq!(fit_text("short", 10), "short");
+        assert_eq!(fit_text("abcdefghij", 6), "abcd..");
+        let wide = image::DynamicImage::ImageRgb8(RgbImage::from_fn(40, 10, |px, _| {
+            if px < 20 {
+                Rgb([255, 0, 0])
+            } else {
+                Rgb([0, 0, 255])
+            }
+        }));
+        let covered = cover_crop(&wide, 10, 10);
+        assert_eq!(covered.dimensions(), (10, 10));
+        assert!(covered.get_pixel(1, 5)[0] > 200);
+        assert!(covered.get_pixel(8, 5)[2] > 200);
     }
 }
