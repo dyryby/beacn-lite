@@ -377,39 +377,99 @@ impl BeacnApp {
                         self.dirty = true;
                     }
                 });
-                let options = target_choices(sessions, &slot.target);
-                let selected = slot.target.menu_label();
-                let mut chosen = slot.target.clone();
-                ComboBox::from_id_salt(("target", index))
-                    .width(ui.available_width())
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for option in &options {
-                            ui.selectable_value(&mut chosen, option.clone(), option.menu_label());
+                if slot.targets.is_empty() {
+                    ui.label(
+                        RichText::new("No apps on this dial yet.")
+                            .size(11.0)
+                            .color(Color32::from_rgb(168, 160, 148)),
+                    );
+                }
+                let targets = slot.targets.clone();
+                for target in &targets {
+                    ui.horizontal(|ui| {
+                        ui.label(target.menu_label());
+                        if ui.button("Remove").clicked() {
+                            self.engine.remove_target(index, &target.key());
+                            self.dirty = true;
                         }
                     });
-                if chosen.key() != slot.target.key() {
-                    self.engine.set_target(index, chosen);
-                    self.dirty = true;
-                }
-                if matches!(slot.target, SlotTarget::Application { .. }) {
-                    let live = sessions
-                        .iter()
-                        .any(|session| crate::audio::targets_match(&session.target, &slot.target));
-                    if !live {
-                        ui.label(
-                            RichText::new("Saved. Applies when this app plays audio.")
-                                .size(11.0)
-                                .color(Color32::from_rgb(168, 160, 148)),
-                        );
+                    if let SlotTarget::Application { .. } = target {
+                        let live = sessions
+                            .iter()
+                            .any(|session| crate::audio::targets_match(&session.target, target));
+                        if !live {
+                            ui.label(
+                                RichText::new("Applies when this app plays audio.")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(168, 160, 148)),
+                            );
+                        }
                     }
                 }
+                let options = addable_targets(sessions, &targets);
+                ComboBox::from_id_salt(("add-target", index))
+                    .width(ui.available_width())
+                    .selected_text("Add app or device")
+                    .show_ui(ui, |ui| {
+                        for option in &options {
+                            if ui.selectable_label(false, option.menu_label()).clicked() {
+                                self.engine.add_target(index, option.clone());
+                                self.dirty = true;
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new("One number for the whole group. New apps jump to it.")
+                        .size(11.0)
+                        .color(Color32::from_rgb(150, 146, 138)),
+                );
                 if self.engine.duplicate_target(index) {
                     ui.label(
-                        RichText::new("Another dial uses this same target.")
+                        RichText::new("Another dial uses one of these apps.")
                             .size(11.0)
                             .color(Color32::from_rgb(208, 160, 90)),
                     );
+                }
+                ui.label(RichText::new("Screen icon").size(11.0));
+                let current = icon_label(&slot.icon);
+                let mut picked = current.to_string();
+                ComboBox::from_id_salt(("icon", index))
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for choice in ["None", "Discord", "Spotify", "Custom PNG"] {
+                            ui.selectable_value(&mut picked, choice.to_string(), choice);
+                        }
+                    });
+                if picked != current {
+                    let stored = match picked.as_str() {
+                        "Discord" => crate::icons::DISCORD.to_string(),
+                        "Spotify" => crate::icons::SPOTIFY.to_string(),
+                        "Custom PNG" => slot
+                            .icon
+                            .strip_prefix(crate::icons::FILE_PREFIX)
+                            .map(|path| format!("{}{path}", crate::icons::FILE_PREFIX))
+                            .unwrap_or_else(|| crate::icons::FILE_PREFIX.to_string()),
+                        _ => crate::icons::NONE.to_string(),
+                    };
+                    self.engine.set_icon(index, stored);
+                    self.dirty = true;
+                }
+                if slot.icon.starts_with(crate::icons::FILE_PREFIX) {
+                    let mut path = slot
+                        .icon
+                        .strip_prefix(crate::icons::FILE_PREFIX)
+                        .unwrap_or("")
+                        .to_string();
+                    ui.label(
+                        RichText::new("PNG path")
+                            .size(11.0)
+                            .color(Color32::from_rgb(168, 160, 148)),
+                    );
+                    if ui.text_edit_singleline(&mut path).changed() {
+                        self.engine
+                            .set_icon(index, format!("{}{path}", crate::icons::FILE_PREFIX));
+                        self.dirty = true;
+                    }
                 }
                 let mut rgb = config::parse_color(&slot.color);
                 if ui.color_edit_button_srgb(&mut rgb).changed() {
@@ -482,7 +542,7 @@ impl BeacnApp {
                 }
                 ui.label(
                     RichText::new(
-                        "A dial press mutes. Turning it up unmutes. Mix Create page buttons move between groups of four slots. Audience buttons are not wired up yet.",
+                        "A dial press mutes every app on that dial. Turning it up unmutes them and sets them all to the same level. Mix Create page buttons move between groups of four slots.",
                     )
                     .size(12.0)
                     .color(Color32::from_rgb(150, 146, 138)),
@@ -646,31 +706,47 @@ fn dial_views(engine: &Engine) -> Vec<DialView> {
                 volume: slot.volume,
                 muted: slot.muted,
                 color: [r, g, b],
-                assigned: !matches!(slot.target, SlotTarget::Unassigned),
+                assigned: slot.assigned(),
+                icon: crate::icons::sprite_for(&slot.icon),
             })
         })
         .collect()
 }
 
-fn target_choices(sessions: &[LiveSession], current: &SlotTarget) -> Vec<SlotTarget> {
-    let mut options = vec![SlotTarget::Unassigned, SlotTarget::Master];
+fn icon_label(icon: &str) -> &'static str {
+    if icon == crate::icons::DISCORD {
+        "Discord"
+    } else if icon == crate::icons::SPOTIFY {
+        "Spotify"
+    } else if icon.starts_with(crate::icons::FILE_PREFIX) {
+        "Custom PNG"
+    } else {
+        "None"
+    }
+}
+
+fn addable_targets(sessions: &[LiveSession], existing: &[SlotTarget]) -> Vec<SlotTarget> {
+    let mut options = Vec::new();
+    if !existing
+        .iter()
+        .any(|target| matches!(target, SlotTarget::Master))
+    {
+        options.push(SlotTarget::Master);
+    }
     for session in sessions {
         match &session.target {
             SlotTarget::Device { .. } | SlotTarget::Application { .. } => {
-                if !options
+                if options
                     .iter()
+                    .chain(existing.iter())
                     .any(|option| option.key() == session.target.key())
                 {
-                    options.push(session.target.clone());
+                    continue;
                 }
+                options.push(session.target.clone());
             }
             SlotTarget::Unassigned | SlotTarget::Master => {}
         }
-    }
-    if !matches!(current, SlotTarget::Unassigned | SlotTarget::Master)
-        && !options.iter().any(|option| option.key() == current.key())
-    {
-        options.push(current.clone());
     }
     options
 }

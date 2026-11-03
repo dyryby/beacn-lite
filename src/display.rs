@@ -4,6 +4,7 @@
 //! 800×480 frame: four columns, a label, a percent, and a bar. There is no
 //! bundled font; glyphs are a 5×7 bitmap so the binary stays small.
 
+use crate::icons::Sprite;
 use crate::protocol::{DeviceModel, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, Rgb, RgbImage};
@@ -15,6 +16,7 @@ pub struct DialView {
     pub muted: bool,
     pub color: [u8; 3],
     pub assigned: bool,
+    pub icon: Option<Sprite>,
 }
 
 pub fn render_jpeg(
@@ -23,15 +25,15 @@ pub fn render_jpeg(
     pages: usize,
     dials: &[DialView],
 ) -> Result<Vec<u8>, String> {
+    let _ = model;
     let mut image = RgbImage::from_pixel(DISPLAY_WIDTH, DISPLAY_HEIGHT, Rgb([18, 19, 22]));
-    fill_rect(&mut image, 0, 0, DISPLAY_WIDTH, 46, [28, 30, 34]);
-    let header = format!(
-        "{}   {}/{}",
-        model.label().to_ascii_uppercase(),
-        page + 1,
-        pages.max(1)
-    );
-    draw_text(&mut image, 24, 16, &header, 2, [232, 226, 216]);
+    let pages = pages.max(1);
+    // The old full-width title bar is gone so the four columns can use the
+    // whole panel. A page number is drawn only when there is somewhere to go.
+    if pages > 1 {
+        let mark = format!("{}/{}", page + 1, pages);
+        draw_text(&mut image, DISPLAY_WIDTH - 52, 8, &mark, 2, [150, 146, 138]);
+    }
 
     let columns = 4u32;
     let col_w = DISPLAY_WIDTH / columns;
@@ -39,19 +41,32 @@ pub fn render_jpeg(
         let x = index * col_w;
         let view = dials.get(index as usize);
         let stripe = view.map(|d| d.color).unwrap_or([40, 42, 46]);
-        fill_rect(&mut image, x + 16, 70, col_w - 32, 8, stripe);
-
-        let (label, volume, muted, assigned) = match view {
+        let (label, volume, muted, assigned, icon) = match view {
             Some(view) => (
                 view.label.to_ascii_uppercase(),
                 view.volume,
                 view.muted,
                 view.assigned,
+                view.icon.clone(),
             ),
-            None => ("EMPTY".into(), 0, false, false),
+            None => ("EMPTY".into(), 0, false, false, None),
         };
+
+        let mut cursor_y = 18u32;
+        if let Some(icon) = icon.as_ref() {
+            let scale = icon_scale(icon);
+            let drawn_w = icon.width * scale;
+            let icon_x = x + col_w.saturating_sub(drawn_w) / 2;
+            blit_sprite(&mut image, icon_x, cursor_y, icon, scale);
+            cursor_y += icon.height * scale + 14;
+        } else {
+            cursor_y = 36;
+        }
+
+        fill_rect(&mut image, x + 28, cursor_y, col_w - 56, 6, stripe);
+        cursor_y += 16;
         let label = clip_chars(&label, 10);
-        draw_text(&mut image, x + 24, 100, &label, 3, [232, 226, 216]);
+        draw_text(&mut image, x + 24, cursor_y, &label, 3, [232, 226, 216]);
 
         let number = if muted {
             "MUTE".to_string()
@@ -67,15 +82,15 @@ pub fn render_jpeg(
         } else {
             [120, 124, 130]
         };
-        draw_text(&mut image, x + 28, 180, &number, 8, num_color);
+        draw_text(&mut image, x + 28, 210, &number, 8, num_color);
 
         let bar_x = x + 24;
         let bar_w = col_w - 48;
-        let bar_y = 360u32;
-        fill_rect(&mut image, bar_x, bar_y, bar_w, 18, [42, 44, 48]);
+        let bar_y = 400u32;
+        fill_rect(&mut image, bar_x, bar_y, bar_w, 28, [42, 44, 48]);
         if assigned && !muted {
             let filled = (u32::from(volume) * bar_w) / 100;
-            fill_rect(&mut image, bar_x, bar_y, filled, 18, stripe);
+            fill_rect(&mut image, bar_x, bar_y, filled, 28, stripe);
         }
     }
 
@@ -93,6 +108,31 @@ pub fn render_jpeg(
 
 fn clip_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
+}
+
+fn icon_scale(icon: &Sprite) -> u32 {
+    let longest = icon.width.max(icon.height).max(1);
+    (72 / longest).max(1)
+}
+
+/// Integer scale, one source pixel to a solid block. That is nearest-neighbor.
+fn blit_sprite(image: &mut RgbImage, x: u32, y: u32, sprite: &Sprite, scale: u32) {
+    let scale = scale.max(1);
+    for row in 0..sprite.height {
+        for col in 0..sprite.width {
+            let i = ((row * sprite.width + col) * 4) as usize;
+            let alpha = sprite.rgba.get(i + 3).copied().unwrap_or(0);
+            if alpha < 128 {
+                continue;
+            }
+            let color = [
+                sprite.rgba[i],
+                sprite.rgba.get(i + 1).copied().unwrap_or(0),
+                sprite.rgba.get(i + 2).copied().unwrap_or(0),
+            ];
+            fill_rect(image, x + col * scale, y + row * scale, scale, scale, color);
+        }
+    }
 }
 
 fn fill_rect(image: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
@@ -265,6 +305,7 @@ mod tests {
                 muted: false,
                 color: [208, 138, 58],
                 assigned: true,
+                icon: None,
             },
             DialView {
                 label: "Chat".into(),
@@ -272,18 +313,32 @@ mod tests {
                 muted: true,
                 color: [110, 168, 160],
                 assigned: true,
+                icon: None,
             },
             DialView {
-                label: "Empty".into(),
+                label: "Discord".into(),
                 volume: 40,
                 muted: false,
-                color: [60, 64, 70],
-                assigned: false,
+                color: [123, 132, 255],
+                assigned: true,
+                icon: crate::icons::sprite_for(crate::icons::DISCORD),
             },
         ];
-        let jpeg = render_jpeg(DeviceModel::MixCreate, 0, 2, &dials).unwrap();
+        let jpeg = render_jpeg(DeviceModel::Mix, 0, 1, &dials).unwrap();
         assert!(jpeg.starts_with(&[0xff, 0xd8]), "missing jpeg SOI");
         assert!(jpeg.len() > 1000);
+        let decoded = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        let top = decoded.get_pixel(8, 8);
+        assert!(
+            top[0] < 24 && top[1] < 28,
+            "the title bar should be gone, pixel was {top:?}"
+        );
+        assert!(
+            decoded
+                .pixels()
+                .any(|pixel| pixel[2] > 180 && pixel[2] > pixel[0]),
+            "discord icon pixels should survive jpeg"
+        );
         assert!(glyph(' ').iter().all(|row| *row == 0));
         assert!(glyph('8').iter().any(|row| *row != 0));
     }

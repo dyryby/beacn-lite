@@ -19,10 +19,11 @@ The USB transport, the audio backend, and the dial-to-slot rules are separate. U
 - Claims interface 0, alternate setting 1, interrupt OUT `0x03` / IN `0x83`.
 - Identity probe, then either notification reads (firmware ≤ 1.2.0.80) or polled reads (newer firmware).
 - Dial turns change a slot by a configurable percent per detent, clamped to 0–100. Turning a muted slot up unmutes it.
-- Pressing a dial toggles mute. The release is ignored, so a hold does not toggle twice.
+- Pressing a dial toggles mute for every app on that dial. The release is ignored, so a hold does not toggle twice.
+- One dial can control several targets at once (Spotify and Firefox, for example). The dial has a single level. Turning it sets every member to that same number. Mute does the same. The first app you put on an empty dial adopts that app's current volume. Apps you add afterwards jump to the dial's current number; the ones already there stay put until you turn the knob. On a later launch, a saved dial pushes its saved number onto every member, so apps that had drifted apart meet again at that number.
 - Mix Create page-left / page-right move between groups of four slots. The same paging is in the window, which is how a Mix (no page buttons) reaches slots 5+.
 - Knob LEDs: slot color, dim red while muted, dim gray when unassigned.
-- Screen: an 800×480 JPEG with the four slots on the current page (label, percent or MUTE, bar). Updates are throttled. Brightness and idle dim are sent to the panel.
+- Screen: an 800×480 picture with four columns (optional pixel icon, name, level, bar). There is no title bar. A small page number is drawn only when there is more than one page. Built-in Discord and Spotify icons are original pixel art, not the companies' logo files. A dial can also use a PNG (`file:` path in the config, or "Custom PNG" in the window). Icons are scaled with nearest-neighbor so they stay blocky. Older configs that only had one `target` still load; the level, mute, and name are kept, and Discord/Spotify icons are filled in when the name or exe matches and no icon was saved yet.
 - Targets: system master, a specific output device, or an application matched by executable name (`chrome.exe`, not a session id that dies on reboot).
 - A saved level is pushed when the app starts and again when a new playback session for that executable appears. Apps that are not playing yet keep the assignment until they do.
 - First launch with no config file adopts the current Windows levels instead of forcing the defaults.

@@ -3,6 +3,7 @@
 //! defaults after quarantining a corrupt file.
 
 use crate::protocol::DeviceModel;
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -95,12 +96,13 @@ impl SlotTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Slot {
     #[serde(default)]
     pub label: String,
-    #[serde(default)]
-    pub target: SlotTarget,
+    /// Every app or device this dial moves together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<SlotTarget>,
     #[serde(default = "default_volume")]
     pub volume: u8,
     #[serde(default)]
@@ -108,6 +110,59 @@ pub struct Slot {
     /// `#RRGGBB`.
     #[serde(default = "default_color")]
     pub color: String,
+    /// `none`, `discord`, `spotify`, or `file:<path>`.
+    #[serde(default = "default_icon")]
+    pub icon: String,
+}
+
+impl Slot {
+    pub fn assigned(&self) -> bool {
+        !self.targets.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for Slot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            label: String,
+            #[serde(default)]
+            targets: Vec<SlotTarget>,
+            /// Pre-group configs stored one target under this name.
+            #[serde(default)]
+            target: Option<SlotTarget>,
+            #[serde(default = "default_volume")]
+            volume: u8,
+            #[serde(default)]
+            muted: bool,
+            #[serde(default = "default_color")]
+            color: String,
+            #[serde(default)]
+            icon: String,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let mut targets: Vec<SlotTarget> = raw
+            .targets
+            .into_iter()
+            .filter(|target| !matches!(target, SlotTarget::Unassigned))
+            .collect();
+        if targets.is_empty() {
+            if let Some(target) = raw.target {
+                if !matches!(target, SlotTarget::Unassigned) {
+                    targets.push(target);
+                }
+            }
+        }
+        Ok(Slot {
+            label: raw.label,
+            targets,
+            volume: raw.volume,
+            muted: raw.muted,
+            color: raw.color,
+            icon: raw.icon,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -191,36 +246,49 @@ fn default_volume() -> u8 {
 fn default_color() -> String {
     "#d08a3a".to_string()
 }
+fn default_icon() -> String {
+    crate::icons::NONE.to_string()
+}
 
 fn default_slots() -> Vec<Slot> {
     vec![
         Slot {
             label: "System".into(),
-            target: SlotTarget::Master,
+            targets: vec![SlotTarget::Master],
             volume: 80,
             muted: false,
             color: "#d08a3a".into(),
-        },
-        Slot {
-            label: "Chat".into(),
-            target: SlotTarget::Unassigned,
-            volume: 70,
-            muted: false,
-            color: "#6ea8a0".into(),
+            icon: default_icon(),
         },
         Slot {
             label: "Game".into(),
-            target: SlotTarget::Unassigned,
+            targets: Vec::new(),
             volume: 80,
             muted: false,
             color: "#c46b5a".into(),
+            icon: default_icon(),
         },
         Slot {
-            label: "Music".into(),
-            target: SlotTarget::Unassigned,
+            label: "Discord".into(),
+            targets: vec![SlotTarget::Application {
+                exe: "discord.exe".into(),
+                name: "Discord".into(),
+            }],
+            volume: 70,
+            muted: false,
+            color: "#7b84ff".into(),
+            icon: crate::icons::DISCORD.into(),
+        },
+        Slot {
+            label: "Spotify".into(),
+            targets: vec![SlotTarget::Application {
+                exe: "spotify.exe".into(),
+                name: "Spotify".into(),
+            }],
             volume: 60,
             muted: false,
-            color: "#7f8fbf".into(),
+            color: "#3dba6e".into(),
+            icon: crate::icons::SPOTIFY.into(),
         },
     ]
 }
@@ -323,8 +391,48 @@ pub fn normalize(config: &mut AppConfig) -> bool {
                 slot.color = color;
                 changed = true;
             }
-            changed |= sanitize_target(&mut slot.target);
+            changed |= sanitize_targets(slot);
         }
+    }
+    changed
+}
+
+fn sanitize_targets(slot: &mut Slot) -> bool {
+    let mut changed = false;
+    let mut cleaned = Vec::new();
+    for mut target in std::mem::take(&mut slot.targets) {
+        changed |= sanitize_target(&mut target);
+        if matches!(target, SlotTarget::Unassigned) {
+            changed = true;
+            continue;
+        }
+        if cleaned
+            .iter()
+            .any(|existing: &SlotTarget| existing.key() == target.key())
+        {
+            changed = true;
+            continue;
+        }
+        cleaned.push(target);
+    }
+    if cleaned.len() > 8 {
+        cleaned.truncate(8);
+        changed = true;
+    }
+    if slot.targets != cleaned {
+        slot.targets = cleaned;
+    }
+    let icon = if slot.icon.trim().is_empty() {
+        changed = true;
+        crate::icons::infer_icon(&slot.label, &slot.targets)
+            .unwrap_or(crate::icons::NONE)
+            .to_string()
+    } else {
+        crate::icons::normalize_icon_name(&slot.icon)
+    };
+    if slot.icon != icon {
+        slot.icon = icon;
+        changed = true;
     }
     changed
 }
@@ -584,10 +692,10 @@ mod tests {
         let path = dir.join("config.json");
         let mut config = AppConfig::default();
         config.profile_mut(DeviceModel::Mix).slots[1].label = "Discord".into();
-        config.profile_mut(DeviceModel::Mix).slots[1].target = SlotTarget::Application {
+        config.profile_mut(DeviceModel::Mix).slots[1].targets = vec![SlotTarget::Application {
             exe: "Discord.exe".into(),
             name: "Discord".into(),
-        };
+        }];
         config.settings.volume_step_percent = 4;
         save(&path, &config).unwrap();
         assert!(path.exists());
@@ -602,11 +710,11 @@ mod tests {
                 assert!(!repaired);
                 assert_eq!(loaded.settings.volume_step_percent, 4);
                 assert_eq!(
-                    loaded.profile(DeviceModel::Mix).slots[1].target,
-                    SlotTarget::Application {
+                    loaded.profile(DeviceModel::Mix).slots[1].targets,
+                    vec![SlotTarget::Application {
                         exe: "Discord.exe".into(),
                         name: "Discord".into(),
-                    }
+                    }]
                 );
             }
             other => panic!("unexpected {other:?}"),
@@ -690,16 +798,74 @@ mod tests {
                 assert!(slot.muted);
                 assert_eq!(slot.color, "#aabbcc");
                 assert_eq!(
-                    slot.target,
-                    SlotTarget::Application {
+                    slot.targets,
+                    vec![SlotTarget::Application {
                         exe: "game.exe".into(),
                         name: "Game".into(),
-                    }
+                    }]
                 );
                 assert!(config.profile(DeviceModel::MixCreate).slots.len() >= 4);
             }
             other => panic!("unexpected {other:?}"),
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_single_target_config_migrates_without_resetting_levels() {
+        let dir = scratch_dir();
+        let path = dir.join("config.json");
+        let raw = r##"{
+            "version": 1,
+            "active_model": "mix",
+            "settings": {
+                "start_on_login": false,
+                "volume_step_percent": 2,
+                "display_brightness": 40,
+                "button_brightness": 8,
+                "dim_after_secs": 180
+            },
+            "profiles": [{
+                "model": "mix",
+                "slots": [
+                    {"label": "MASTER", "target": {"kind": "master"}, "volume": 100, "muted": false, "color": "#d08a3a"},
+                    {"label": "GAME", "target": {"kind": "unassigned"}, "volume": 100, "muted": false, "color": "#c46b5a"},
+                    {"label": "DISCORD", "target": {"kind": "application", "exe": "discord.exe", "name": "Discord"}, "volume": 100, "muted": false, "color": "#7b84ff"},
+                    {"label": "SPOTIFY", "target": {"kind": "application", "exe": "spotify.exe", "name": "Spotify"}, "volume": 100, "muted": true, "color": "#3dba6e"}
+                ]
+            }]
+        }"##;
+        fs::write(&path, raw).unwrap();
+        let config = match load(&path).unwrap() {
+            LoadOutcome::Loaded { config, repaired } => {
+                assert!(
+                    repaired,
+                    "filling icons and the targets list should save back"
+                );
+                config
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        let slots = &config.profile(DeviceModel::Mix).slots;
+        assert_eq!(slots[0].volume, 100);
+        assert_eq!(slots[0].targets, vec![SlotTarget::Master]);
+        assert!(slots[1].targets.is_empty());
+        assert_eq!(slots[1].volume, 100);
+        assert_eq!(slots[2].icon, "discord");
+        assert_eq!(slots[3].icon, "spotify");
+        assert!(slots[3].muted);
+        assert_eq!(slots[2].targets[0].key(), "app:discord.exe");
+        save(&path, &config).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let discord = &saved["profiles"][0]["slots"][2];
+        assert!(
+            discord.get("target").is_none(),
+            "legacy field is not rewritten"
+        );
+        assert_eq!(discord["targets"][0]["exe"], "discord.exe");
+        assert_eq!(discord["volume"], 100);
+        assert_eq!(discord["icon"], "discord");
         let _ = fs::remove_dir_all(dir);
     }
 

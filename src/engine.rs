@@ -44,7 +44,7 @@ impl Engine {
             LoadOutcome::Missing(config) => (config, Startup::Adopt, None, false),
             LoadOutcome::Loaded { config, repaired } => {
                 let note = repaired.then(|| {
-                    "Some saved values were out of range and were corrected.".to_string()
+                    "Your saved dials were kept. A few fields were updated for this version (icons, grouped apps, or a value that was out of range).".to_string()
                 });
                 (config, Startup::Push, note, false)
             }
@@ -210,7 +210,31 @@ impl Engine {
         self.persist();
     }
 
+    /// Replace every app on this dial with one target.
+    ///
+    /// An empty/unassigned target clears the dial. A real target becomes the
+    /// only member. If that app is playing, the dial adopts its current level.
     pub fn set_target(&mut self, index: usize, target: SlotTarget) {
+        if let Some(slot) = self.slot_mut(index) {
+            slot.targets.clear();
+        }
+        if matches!(target, SlotTarget::Unassigned) {
+            self.persist();
+            return;
+        }
+        self.add_target(index, target);
+    }
+
+    /// Add an app or device to this dial.
+    ///
+    /// The dial has one level. The first member adopts that app's live level
+    /// when we can see it. Later members are pulled to the dial's current
+    /// level so the group stays together. Apps already on the dial are not
+    /// moved until you turn the knob.
+    pub fn add_target(&mut self, index: usize, target: SlotTarget) {
+        if matches!(target, SlotTarget::Unassigned) {
+            return;
+        }
         if let Ok(live) = self.audio.list_sessions() {
             self.sessions = live;
         }
@@ -219,17 +243,60 @@ impl Engine {
             .iter()
             .find(|session| targets_match(&session.target, &target))
             .map(|session| (session.volume, session.muted));
-        if let Some((volume, muted)) = sampled {
-            if let Some(slot) = self.slot_mut(index) {
-                slot.volume = volume;
-                slot.muted = muted;
+        let already = self
+            .slots()
+            .get(index)
+            .map(|slot| {
+                slot.targets
+                    .iter()
+                    .any(|existing| existing.key() == target.key())
+            })
+            .unwrap_or(true);
+        if already {
+            return;
+        }
+        let empty = self
+            .slots()
+            .get(index)
+            .map(|slot| slot.targets.is_empty())
+            .unwrap_or(true);
+        if empty {
+            if let Some((volume, muted)) = sampled {
+                if let Some(slot) = self.slot_mut(index) {
+                    slot.volume = volume;
+                    slot.muted = muted;
+                }
             }
         }
         if let Some(slot) = self.slot_mut(index) {
-            slot.target = target;
+            if slot.targets.len() >= 8 {
+                return;
+            }
+            if slot.icon == crate::icons::NONE {
+                if let Some(guess) = crate::icons::infer_icon(&slot.label, &[target.clone()]) {
+                    slot.icon = guess.to_string();
+                }
+            }
+            slot.targets.push(target);
         }
         self.applied.clear();
         self.push_slot(index);
+        self.persist();
+    }
+
+    pub fn remove_target(&mut self, index: usize, key: &str) {
+        if let Some(slot) = self.slot_mut(index) {
+            slot.targets.retain(|target| target.key() != key);
+        }
+        self.applied.clear();
+        self.persist();
+    }
+
+    pub fn set_icon(&mut self, index: usize, icon: String) {
+        let icon = crate::icons::normalize_icon_name(&icon);
+        if let Some(slot) = self.slot_mut(index) {
+            slot.icon = icon;
+        }
         self.persist();
     }
 
@@ -241,10 +308,11 @@ impl Engine {
         let n = profile.slots.len() + 1;
         profile.slots.push(Slot {
             label: format!("Slot {n}"),
-            target: SlotTarget::Unassigned,
+            targets: Vec::new(),
             volume: 50,
             muted: false,
             color: "#8a8f98".into(),
+            icon: crate::icons::NONE.into(),
         });
         self.persist();
     }
@@ -307,7 +375,9 @@ impl Engine {
         match self.startup {
             Startup::Adopt => {
                 for index in 0..self.slots().len() {
-                    let target = self.slots()[index].target.clone();
+                    let Some(target) = self.slots()[index].targets.first().cloned() else {
+                        continue;
+                    };
                     let sampled = self
                         .sessions
                         .iter()
@@ -349,22 +419,22 @@ impl Engine {
             }
         };
         self.audio_error = None;
-        let mut pending: Vec<SlotTarget> = Vec::new();
+        let mut pending_slots = Vec::new();
         for session in &sessions {
-            if let Some(slot) = self.slot_for_target(&session.target) {
-                let stamp = (session.instance_id.clone(), slot.volume, slot.muted);
-                if !self.applied.contains(&stamp)
-                    && !pending.iter().any(|t| t.key() == slot.target.key())
-                {
-                    pending.push(slot.target.clone());
-                }
+            let Some(index) = self.slot_index_for_target(&session.target) else {
+                continue;
+            };
+            let Some(slot) = self.slots().get(index) else {
+                continue;
+            };
+            let stamp = (session.instance_id.clone(), slot.volume, slot.muted);
+            if !self.applied.contains(&stamp) && !pending_slots.contains(&index) {
+                pending_slots.push(index);
             }
         }
         self.sessions = sessions;
-        for target in pending {
-            if let Some(index) = self.slot_index_for_target(&target) {
-                self.push_slot(index);
-            }
+        for index in pending_slots {
+            self.push_slot(index);
         }
         self.remember_applied();
     }
@@ -376,9 +446,7 @@ impl Engine {
                 let index = self.page * 4 + dial.index();
                 let color = match self.slots().get(index) {
                     Some(slot) if slot.muted => Rgba::new(150, 52, 44),
-                    Some(slot) if matches!(slot.target, SlotTarget::Unassigned) => {
-                        Rgba::new(48, 52, 58)
-                    }
+                    Some(slot) if !slot.assigned() => Rgba::new(48, 52, 58),
                     Some(slot) => {
                         let [red, green, blue] = config::parse_color(&slot.color);
                         Rgba::new(red, green, blue)
@@ -394,14 +462,17 @@ impl Engine {
         let Some(slot) = self.slots().get(index) else {
             return false;
         };
-        if matches!(slot.target, SlotTarget::Unassigned) {
+        if !slot.assigned() {
             return false;
         }
-        let key = slot.target.key();
-        self.slots()
-            .iter()
-            .enumerate()
-            .any(|(other, candidate)| other != index && candidate.target.key() == key)
+        let keys: Vec<String> = slot.targets.iter().map(SlotTarget::key).collect();
+        self.slots().iter().enumerate().any(|(other, candidate)| {
+            other != index
+                && candidate
+                    .targets
+                    .iter()
+                    .any(|target| keys.iter().any(|key| key == &target.key()))
+        })
     }
 
     fn mixer_state(&self) -> MixerState {
@@ -412,7 +483,11 @@ impl Engine {
                 .map(|slot| MixerSlot {
                     volume: slot.volume,
                     muted: slot.muted,
-                    target: slot.target.clone(),
+                    target: slot
+                        .targets
+                        .first()
+                        .cloned()
+                        .unwrap_or(SlotTarget::Unassigned),
                 })
                 .collect(),
             page: self.page,
@@ -434,12 +509,17 @@ impl Engine {
         let Some(slot) = self.slots().get(index).cloned() else {
             return;
         };
-        if matches!(slot.target, SlotTarget::Unassigned) {
+        if slot.targets.is_empty() {
             return;
         }
-        if let Err(err) = self.audio.apply(&slot.target, slot.volume, slot.muted) {
-            self.note_audio_error(err);
-        } else {
+        let mut failed = false;
+        for target in &slot.targets {
+            if let Err(err) = self.audio.apply(target, slot.volume, slot.muted) {
+                self.note_audio_error(err);
+                failed = true;
+            }
+        }
+        if !failed {
             self.audio_error = None;
         }
     }
@@ -459,15 +539,19 @@ impl Engine {
     }
 
     fn slot_for_target(&self, target: &SlotTarget) -> Option<&Slot> {
-        self.slots()
-            .iter()
-            .find(|slot| targets_match(&slot.target, target))
+        self.slots().iter().find(|slot| {
+            slot.targets
+                .iter()
+                .any(|candidate| targets_match(candidate, target))
+        })
     }
 
     fn slot_index_for_target(&self, target: &SlotTarget) -> Option<usize> {
-        self.slots()
-            .iter()
-            .position(|slot| targets_match(&slot.target, target))
+        self.slots().iter().position(|slot| {
+            slot.targets
+                .iter()
+                .any(|candidate| targets_match(candidate, target))
+        })
     }
 
     fn slot_mut(&mut self, index: usize) -> Option<&mut Slot> {
@@ -667,6 +751,75 @@ mod tests {
         assert!(!engine.startup_sync());
         assert!(engine.audio_error.as_deref().unwrap().contains("offline"));
         assert!(engine.startup_sync(), "the next attempt should succeed");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_dial_moves_and_mutes_every_grouped_app() {
+        let (mut engine, mock, dir) = fixture(None);
+        mock.lock().unwrap().sessions[0].volume = 40;
+        assert!(engine.startup_sync());
+        assert_eq!(
+            engine.slots()[0].volume,
+            40,
+            "the dial adopts the first app"
+        );
+        engine.add_target(
+            0,
+            SlotTarget::Application {
+                exe: "chrome.exe".into(),
+                name: "Google Chrome".into(),
+            },
+        );
+        assert_eq!(engine.slots()[0].targets.len(), 2);
+        assert_eq!(
+            engine.slots()[0].volume,
+            40,
+            "adding a second app must not jump the dial"
+        );
+        let calls = mock.lock().unwrap().calls.clone();
+        assert!(calls.iter().any(|call| {
+            call.volume == 40 && !call.muted && matches!(call.target, SlotTarget::Master)
+        }));
+        assert!(calls.iter().any(|call| {
+            call.volume == 40
+                && matches!(&call.target, SlotTarget::Application { exe, .. } if exe == "chrome.exe")
+        }));
+
+        mock.lock().unwrap().calls.clear();
+        engine.handle_inputs(&[InputEvent::Dial {
+            dial: DialId::Dial1,
+            delta: 2,
+        }]);
+        assert_eq!(engine.slots()[0].volume, 44);
+        let calls = mock.lock().unwrap().calls.clone();
+        assert!(
+            calls
+                .iter()
+                .filter(|call| call.volume == 44 && !call.muted)
+                .count()
+                >= 2,
+            "the turn must reach every target in the group: {calls:?}"
+        );
+
+        mock.lock().unwrap().calls.clear();
+        engine.handle_inputs(&[InputEvent::Button {
+            button: ButtonId::Dial1,
+            state: ButtonState::Pressed,
+        }]);
+        let calls = mock.lock().unwrap().calls.clone();
+        assert!(
+            calls
+                .iter()
+                .filter(|call| call.muted && call.volume == 44)
+                .count()
+                >= 2,
+            "mute must cover the whole group: {calls:?}"
+        );
+
+        engine.remove_target(0, "app:chrome.exe");
+        assert_eq!(engine.slots()[0].targets.len(), 1);
+        assert!(matches!(engine.slots()[0].targets[0], SlotTarget::Master));
         let _ = fs::remove_dir_all(dir);
     }
 

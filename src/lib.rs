@@ -10,6 +10,7 @@ pub mod autostart;
 pub mod config;
 pub mod display;
 pub mod engine;
+pub mod icons;
 pub mod mapping;
 pub mod protocol;
 pub mod ui;
