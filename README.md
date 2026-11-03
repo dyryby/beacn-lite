@@ -66,6 +66,8 @@ cargo build --release
 target\release\beacn-lite.exe
 ```
 
+WASAPI is initialized on the UI thread as a single-threaded COM apartment, before the window opens. That is the mode `winit` needs for `OleInitialize`. Do not call `CoInitializeEx(COINIT_MULTITHREADED)` on that thread; the window panics at startup with `RPC_E_CHANGED_MODE`. On Windows, `cargo test sta_init_allows_ole_initialize` checks this.
+
 Try the window with no hardware first:
 
 ```bat

@@ -2,6 +2,12 @@
 //!
 //! Per-application volume uses `ISimpleAudioVolume` on every active render
 //! endpoint. "System master" and specific outputs use `IAudioEndpointVolume`.
+//!
+//! COM on this thread must stay in the single-threaded apartment. `eframe` /
+//! `winit` calls `OleInitialize` when the window is created, and that fails
+//! with `RPC_E_CHANGED_MODE` if the thread was already initialized as MTA.
+//! `WasapiAudio::open` runs on the UI thread before the window exists, so it
+//! must not call `CoInitializeEx(COINIT_MULTITHREADED)`.
 
 use super::{exe_names_match, AudioBackend, AudioError, LiveSession};
 use crate::config::SlotTarget;
@@ -15,7 +21,8 @@ use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    STGM_READ,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -28,21 +35,40 @@ pub struct WasapiAudio;
 
 impl WasapiAudio {
     pub fn open() -> Result<Self, AudioError> {
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if hr.is_err() && hr.0 != RPC_E_CHANGED_MODE {
-                return Err(AudioError::new(format!(
-                    "COM init failed ({:#010x})",
-                    hr.0 as u32
-                )));
-            }
-        }
+        // STA, not MTA. See the module comment. Later calls are idempotent
+        // (`S_FALSE` once the apartment exists, including after winit's
+        // `OleInitialize`).
+        ensure_sta()?;
         Ok(Self)
+    }
+}
+
+/// Initialize this thread as an STA COM apartment, if it is not one already.
+///
+/// `RPC_E_CHANGED_MODE` is a hard error: the thread is already MTA, and the
+/// window cannot be created on it.
+pub(crate) fn ensure_sta() -> Result<(), AudioError> {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if hr.is_ok() {
+            return Ok(());
+        }
+        if hr.0 == RPC_E_CHANGED_MODE {
+            return Err(AudioError::new(
+                "this thread is already in the multithreaded COM apartment. \
+                 The UI thread must stay single-threaded so the window can call OleInitialize.",
+            ));
+        }
+        Err(AudioError::new(format!(
+            "COM init failed ({:#010x})",
+            hr.0 as u32
+        )))
     }
 }
 
 impl AudioBackend for WasapiAudio {
     fn list_sessions(&mut self) -> Result<Vec<LiveSession>, AudioError> {
+        ensure_sta()?;
         unsafe { enumerate() }
     }
 
@@ -50,6 +76,7 @@ impl AudioBackend for WasapiAudio {
         if matches!(target, SlotTarget::Unassigned) {
             return Ok(());
         }
+        ensure_sta()?;
         let scalar = (f32::from(volume) / 100.0).clamp(0.0, 1.0);
         unsafe {
             match target {
@@ -354,4 +381,33 @@ fn scalar_to_percent(scalar: f32) -> u8 {
 
 fn win_err(err: windows::core::Error) -> AudioError {
     AudioError::new(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_sta;
+
+    /// winit panics if `OleInitialize` returns `RPC_E_CHANGED_MODE`. That
+    /// happens when this thread was put in the MTA first. Run on a fresh
+    /// thread so the test runner's own COM state cannot hide the bug.
+    #[test]
+    fn sta_init_allows_ole_initialize() {
+        let allowed = std::thread::spawn(|| {
+            ensure_sta().expect("STA COM init");
+            unsafe {
+                let ole = windows::Win32::System::Ole::OleInitialize(None);
+                let ok = ole.is_ok();
+                if ok {
+                    windows::Win32::System::Ole::OleUninitialize();
+                }
+                ok
+            }
+        })
+        .join()
+        .expect("COM thread");
+        assert!(
+            allowed,
+            "OleInitialize failed after ensure_sta; the UI thread must not be MTA"
+        );
+    }
 }
