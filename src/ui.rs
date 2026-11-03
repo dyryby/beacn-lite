@@ -1,0 +1,718 @@
+//! Assignment window. The process also owns the USB thread; hiding the
+//! window does not stop the mixer.
+
+use crate::audio::LiveSession;
+use crate::config::{self, SlotTarget};
+use crate::display::{self, DialView};
+use crate::engine::Engine;
+use crate::protocol::{ButtonId, ButtonState, DeviceModel, DialId, InputEvent};
+use crate::usb::{self, ConnectedDevice, UsbEvent, UsbHandle};
+use eframe::egui::{
+    self, Align, Color32, ComboBox, Frame, Layout, Margin, RichText, Rounding, ScrollArea, Slider,
+    Stroke, Vec2,
+};
+use std::time::{Duration, Instant};
+
+pub struct BeacnApp {
+    engine: Engine,
+    usb: UsbHandle,
+    demo: bool,
+    last_sync: Instant,
+    last_frame: Instant,
+    dirty: bool,
+    quit: bool,
+    #[cfg(windows)]
+    tray: Option<WindowsTray>,
+}
+
+#[cfg(windows)]
+struct WindowsTray {
+    _icon: tray_icon::TrayIcon,
+    show_id: tray_icon::menu::MenuId,
+    quit_id: tray_icon::menu::MenuId,
+}
+
+pub fn run(app: BeacnApp) -> eframe::Result<()> {
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1080.0, 760.0])
+        .with_min_inner_size([680.0, 560.0])
+        .with_title("Beacn Lite");
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Beacn Lite",
+        options,
+        Box::new(|cc| {
+            apply_style(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+impl BeacnApp {
+    pub fn new(engine: Engine, usb: UsbHandle, demo: bool) -> Self {
+        Self {
+            engine,
+            usb,
+            demo,
+            last_sync: Instant::now() - Duration::from_secs(10),
+            last_frame: Instant::now() - Duration::from_secs(10),
+            dirty: true,
+            quit: false,
+            #[cfg(windows)]
+            tray: None,
+        }
+    }
+}
+
+impl eframe::App for BeacnApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump_usb();
+        if self.last_sync.elapsed() >= Duration::from_secs(1) {
+            self.engine.sync_sessions();
+            self.last_sync = Instant::now();
+        }
+        self.publish_device();
+        #[cfg(windows)]
+        self.pump_tray(ctx);
+
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if self.tray_hides_instead_of_quitting() && !self.quit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ScrollArea::vertical().show(ui, |ui| {
+                self.draw(ui);
+            });
+        });
+
+        let interval = if self.engine.device.is_some() {
+            40
+        } else {
+            200
+        };
+        ctx.request_repaint_after(Duration::from_millis(interval));
+        if self.quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.usb.shutdown();
+    }
+}
+
+impl BeacnApp {
+    fn tray_hides_instead_of_quitting(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.tray.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn pump_usb(&mut self) {
+        while let Ok(event) = self.usb.events.try_recv() {
+            match event {
+                UsbEvent::Connected(device) => {
+                    log::info!(
+                        "connected {} serial {} firmware {}",
+                        device.model,
+                        device.serial,
+                        device.firmware
+                    );
+                    self.engine.link_note = None;
+                    self.engine.attach_device(device);
+                    self.dirty = true;
+                    self.last_sync = Instant::now() - Duration::from_secs(10);
+                }
+                UsbEvent::Disconnected { reason } => {
+                    log::info!("disconnected: {reason}");
+                    self.engine.detach_device();
+                    self.engine.link_note = Some(reason);
+                    self.dirty = true;
+                }
+                UsbEvent::Inputs(events) => {
+                    self.engine.handle_inputs(&events);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn publish_device(&mut self) {
+        if self.demo || self.engine.device.is_none() || !self.dirty {
+            return;
+        }
+        if self.last_frame.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        let leds = self.engine.led_colors();
+        let settings = self.engine.config.settings.clone();
+        let page = self.engine.page;
+        let pages = self.engine.page_count();
+        let model = self.engine.model;
+        let views = dial_views(&self.engine);
+        let frame = display::render_jpeg(model, page, pages, &views).ok();
+        let mut desired = usb::lock_desired(&self.usb.desired);
+        desired.leds = leds;
+        desired.display_brightness = settings.display_brightness;
+        desired.button_brightness = settings.button_brightness;
+        desired.dim_after_secs = settings.dim_after_secs;
+        if frame.is_some() {
+            desired.frame = frame;
+        }
+        desired.generation = desired.generation.wrapping_add(1);
+        drop(desired);
+        self.last_frame = Instant::now();
+        self.dirty = false;
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        self.header(ui);
+        ui.add_space(8.0);
+        if let Some(note) = self.engine.config_note.clone() {
+            banner(ui, Color32::from_rgb(92, 72, 40), &note);
+        }
+        if let Some(err) = self.engine.audio_error.clone() {
+            banner(ui, Color32::from_rgb(92, 48, 42), &err);
+        }
+        if self.engine.device.is_none() {
+            if let Some(note) = self.engine.link_note.clone() {
+                banner(ui, Color32::from_rgb(72, 48, 42), &note);
+            }
+        }
+        self.dial_grid(ui);
+        ui.add_space(12.0);
+        self.settings(ui);
+        if self.demo {
+            ui.add_space(8.0);
+            self.simulator(ui);
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("Config  {}", self.engine.config_path().display()))
+                .size(12.0)
+                .color(Color32::from_rgb(140, 136, 128)),
+        );
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Beacn Lite").size(26.0).strong());
+            ui.label(
+                RichText::new("per-app volume")
+                    .size(14.0)
+                    .color(Color32::from_rgb(168, 160, 148)),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Quit").clicked() {
+                    self.quit = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let (dot, label) = if self.demo {
+                (
+                    Color32::from_rgb(208, 138, 58),
+                    "Demo mixer. Sliders and the simulator use fake apps, not the PC volume."
+                        .to_string(),
+                )
+            } else if let Some(device) = &self.engine.device {
+                (Color32::from_rgb(110, 168, 120), device_line(device))
+            } else {
+                (
+                    Color32::from_rgb(180, 96, 78),
+                    "No Mix plugged in. Assignments stay saved and apply when it reconnects."
+                        .to_string(),
+                )
+            };
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+            ui.painter().circle_filled(rect.center(), 5.0, dot);
+            ui.label(label);
+        });
+
+        ui.horizontal(|ui| {
+            let pages = self.engine.page_count();
+            let page = self.engine.page;
+            if ui
+                .add_enabled(page > 0, egui::Button::new("Page left"))
+                .clicked()
+            {
+                self.engine.set_page(page.saturating_sub(1));
+                self.dirty = true;
+            }
+            ui.label(format!("Page {} of {}", page + 1, pages));
+            if ui
+                .add_enabled(page + 1 < pages, egui::Button::new("Page right"))
+                .clicked()
+            {
+                self.engine.set_page(page + 1);
+                self.dirty = true;
+            }
+            ui.add_space(12.0);
+            if self.engine.device.is_none() && !self.demo {
+                let mut model = self.engine.model;
+                ComboBox::from_id_salt("model")
+                    .selected_text(model.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut model, DeviceModel::Mix, "Beacn Mix");
+                        ui.selectable_value(&mut model, DeviceModel::MixCreate, "Beacn Mix Create");
+                    });
+                if model != self.engine.model {
+                    self.engine.set_model(model);
+                    self.dirty = true;
+                }
+            } else {
+                ui.label(
+                    RichText::new(self.engine.model.label()).color(Color32::from_rgb(208, 138, 58)),
+                );
+            }
+        });
+    }
+
+    fn dial_grid(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let columns: usize = if width < 560.0 {
+            1
+        } else if width < 1180.0 {
+            2
+        } else {
+            4
+        };
+        let card_w = ((width - 12.0 * (columns as f32 - 1.0)) / columns as f32).max(180.0);
+        let page = self.engine.page;
+        let slots: Vec<_> = self.engine.slots().to_vec();
+        let sessions = self.engine.sessions.clone();
+        let start = page * 4;
+        let visible: Vec<_> = (0..4)
+            .filter(|offset| start + offset < slots.len())
+            .collect();
+
+        egui::Grid::new("dials")
+            .num_columns(columns)
+            .spacing([12.0, 12.0])
+            .min_col_width(card_w)
+            .max_col_width(card_w)
+            .show(ui, |ui| {
+                for (n, offset) in visible.into_iter().enumerate() {
+                    let index = start + offset;
+                    ui.vertical(|ui| {
+                        ui.set_width(card_w);
+                        self.dial_card(ui, index, offset, &slots[index], &sessions);
+                    });
+                    if (n + 1) % columns == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
+    fn dial_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        offset: usize,
+        slot: &crate::config::Slot,
+        sessions: &[LiveSession],
+    ) {
+        let accent = {
+            let [r, g, b] = config::parse_color(&slot.color);
+            Color32::from_rgb(r, g, b)
+        };
+        Frame::none()
+            .fill(Color32::from_rgb(32, 34, 38))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::same(14.0))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 50, 56)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 7.0, accent);
+                    ui.label(
+                        RichText::new(format!("Dial {}", offset + 1))
+                            .strong()
+                            .size(15.0),
+                    );
+                    if slot.muted {
+                        ui.label(
+                            RichText::new("MUTED")
+                                .size(11.0)
+                                .color(Color32::from_rgb(212, 120, 104)),
+                        );
+                    }
+                });
+                let mut label = slot.label.clone();
+                if ui.text_edit_singleline(&mut label).changed() {
+                    self.engine.set_label(index, label);
+                    self.dirty = true;
+                }
+                let mut volume = slot.volume as f32;
+                let slider = Slider::new(&mut volume, 0.0..=100.0)
+                    .show_value(false)
+                    .trailing_fill(true);
+                if ui.add(slider).changed() {
+                    self.engine.set_volume(index, volume.round() as u8);
+                    self.dirty = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}%", slot.volume))
+                            .size(22.0)
+                            .strong(),
+                    );
+                    let mute_label = if slot.muted { "Unmute" } else { "Mute" };
+                    if ui.button(mute_label).clicked() {
+                        self.engine.set_muted(index, !slot.muted);
+                        self.dirty = true;
+                    }
+                });
+                let options = target_choices(sessions, &slot.target);
+                let selected = slot.target.menu_label();
+                let mut chosen = slot.target.clone();
+                ComboBox::from_id_salt(("target", index))
+                    .width(ui.available_width())
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for option in &options {
+                            ui.selectable_value(&mut chosen, option.clone(), option.menu_label());
+                        }
+                    });
+                if chosen.key() != slot.target.key() {
+                    self.engine.set_target(index, chosen);
+                    self.dirty = true;
+                }
+                if matches!(slot.target, SlotTarget::Application { .. }) {
+                    let live = sessions
+                        .iter()
+                        .any(|session| crate::audio::targets_match(&session.target, &slot.target));
+                    if !live {
+                        ui.label(
+                            RichText::new("Saved. Applies when this app plays audio.")
+                                .size(11.0)
+                                .color(Color32::from_rgb(168, 160, 148)),
+                        );
+                    }
+                }
+                if self.engine.duplicate_target(index) {
+                    ui.label(
+                        RichText::new("Another dial uses this same target.")
+                            .size(11.0)
+                            .color(Color32::from_rgb(208, 160, 90)),
+                    );
+                }
+                let mut rgb = config::parse_color(&slot.color);
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    self.engine.set_color(
+                        index,
+                        format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]),
+                    );
+                    self.dirty = true;
+                }
+            });
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        Frame::none()
+            .fill(Color32::from_rgb(28, 30, 34))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Mixer").strong());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Add slot").clicked() {
+                        self.engine.add_slot();
+                        self.dirty = true;
+                    }
+                    if ui.button("Remove last slot").clicked() {
+                        self.engine.remove_last_slot();
+                        self.dirty = true;
+                    }
+                    if ui.button("Refresh audio").clicked() {
+                        self.last_sync = Instant::now() - Duration::from_secs(10);
+                        self.engine.sync_sessions();
+                    }
+                    if ui.button("Open config folder").clicked() {
+                        open_folder(self.engine.config_path());
+                    }
+                });
+                ui.add_space(6.0);
+                let mut step = self.engine.config.settings.volume_step_percent;
+                if ui
+                    .add(Slider::new(&mut step, 1..=10).text("percent per detent"))
+                    .changed()
+                {
+                    self.engine.set_step(step);
+                    self.dirty = true;
+                }
+                let mut display = self.engine.config.settings.display_brightness;
+                if ui
+                    .add(Slider::new(&mut display, 1..=100).text("screen brightness"))
+                    .changed()
+                {
+                    self.engine.set_display_brightness(display);
+                    self.dirty = true;
+                }
+                let mut buttons = self.engine.config.settings.button_brightness;
+                if ui
+                    .add(Slider::new(&mut buttons, 0..=10).text("knob light brightness"))
+                    .changed()
+                {
+                    self.engine.set_button_brightness(buttons);
+                    self.dirty = true;
+                }
+                let mut login = self.engine.config.settings.start_on_login;
+                if ui.checkbox(&mut login, "Start on login").changed() {
+                    match crate::autostart::set_enabled(login) {
+                        Ok(()) => self.engine.set_start_on_login(login),
+                        Err(err) => {
+                            self.engine.config_note = Some(format!("Start on login: {err}"));
+                        }
+                    }
+                }
+                ui.label(
+                    RichText::new(
+                        "A dial press mutes. Turning it up unmutes. Mix Create page buttons move between groups of four slots. Audience buttons are not wired up yet.",
+                    )
+                    .size(12.0)
+                    .color(Color32::from_rgb(150, 146, 138)),
+                );
+            });
+    }
+
+    fn simulator(&mut self, ui: &mut egui::Ui) {
+        Frame::none()
+            .fill(Color32::from_rgb(36, 32, 28))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Hardware simulator").strong());
+                ui.label(
+                    RichText::new(
+                        "These buttons stand in for the real dials. Quit and run without --demo on the machine that has the mixer.",
+                    )
+                    .size(12.0)
+                    .color(Color32::from_rgb(176, 164, 148)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for dial in DialId::ALL {
+                        ui.group(|ui| {
+                            ui.label(dial.to_string());
+                            ui.horizontal(|ui| {
+                                if ui.button("−").clicked() {
+                                    self.engine.handle_inputs(&[InputEvent::Dial {
+                                        dial,
+                                        delta: -1,
+                                    }]);
+                                    self.dirty = true;
+                                }
+                                if ui.button("+").clicked() {
+                                    self.engine.handle_inputs(&[InputEvent::Dial { dial, delta: 1 }]);
+                                    self.dirty = true;
+                                }
+                                if ui.button("Press").clicked() {
+                                    let button = match dial {
+                                        DialId::Dial1 => ButtonId::Dial1,
+                                        DialId::Dial2 => ButtonId::Dial2,
+                                        DialId::Dial3 => ButtonId::Dial3,
+                                        DialId::Dial4 => ButtonId::Dial4,
+                                    };
+                                    self.engine.handle_inputs(&[
+                                        InputEvent::Button {
+                                            button,
+                                            state: ButtonState::Pressed,
+                                        },
+                                        InputEvent::Button {
+                                            button,
+                                            state: ButtonState::Released,
+                                        },
+                                    ]);
+                                    self.dirty = true;
+                                }
+                            });
+                        });
+                    }
+                    if ui.button("Page").clicked() {
+                        self.engine.handle_inputs(&[InputEvent::Button {
+                            button: ButtonId::PageRight,
+                            state: ButtonState::Pressed,
+                        }]);
+                        self.dirty = true;
+                    }
+                });
+            });
+    }
+
+    #[cfg(windows)]
+    fn pump_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() {
+            self.tray = WindowsTray::install();
+        }
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        use tray_icon::menu::MenuEvent;
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id == tray.show_id {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            } else if event.id == tray.quit_id {
+                self.quit = true;
+            }
+        }
+        while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+            if let tray_icon::TrayIconEvent::Click {
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl WindowsTray {
+    fn install() -> Option<Self> {
+        use tray_icon::menu::{Menu, MenuItem};
+        use tray_icon::{Icon, TrayIconBuilder};
+        let show = MenuItem::with_id("show", "Open Beacn Lite", true, None);
+        let quit = MenuItem::with_id("quit", "Quit", true, None);
+        let menu = Menu::new();
+        menu.append(&show).ok()?;
+        menu.append(&quit).ok()?;
+        let icon = Icon::from_rgba(tray_pixels(), 32, 32).ok()?;
+        let icon = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip("Beacn Lite")
+            .with_icon(icon)
+            .build()
+            .ok()?;
+        Some(Self {
+            show_id: show.id().clone(),
+            quit_id: quit.id().clone(),
+            _icon: icon,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn tray_pixels() -> Vec<u8> {
+    let mut pixels = vec![0u8; 32 * 32 * 4];
+    for y in 0..32 {
+        for x in 0..32 {
+            let dx = x as i32 - 16;
+            let dy = y as i32 - 16;
+            let i = (y * 32 + x) * 4;
+            if dx * dx + dy * dy <= 14 * 14 {
+                pixels[i] = 208;
+                pixels[i + 1] = 138;
+                pixels[i + 2] = 58;
+                pixels[i + 3] = 255;
+            }
+        }
+    }
+    pixels
+}
+
+fn device_line(device: &ConnectedDevice) -> String {
+    let mode = if device.notify_mode { "notify" } else { "poll" };
+    format!(
+        "{}  ·  {}  ·  firmware {}  ·  {}  ·  {}",
+        device.model, device.serial, device.firmware, device.location, mode
+    )
+}
+
+fn dial_views(engine: &Engine) -> Vec<DialView> {
+    let start = engine.page * 4;
+    (0..4)
+        .filter_map(|offset| {
+            let slot = engine.slots().get(start + offset)?;
+            let [r, g, b] = config::parse_color(&slot.color);
+            Some(DialView {
+                label: slot.label.clone(),
+                volume: slot.volume,
+                muted: slot.muted,
+                color: [r, g, b],
+                assigned: !matches!(slot.target, SlotTarget::Unassigned),
+            })
+        })
+        .collect()
+}
+
+fn target_choices(sessions: &[LiveSession], current: &SlotTarget) -> Vec<SlotTarget> {
+    let mut options = vec![SlotTarget::Unassigned, SlotTarget::Master];
+    for session in sessions {
+        match &session.target {
+            SlotTarget::Device { .. } | SlotTarget::Application { .. } => {
+                if !options
+                    .iter()
+                    .any(|option| option.key() == session.target.key())
+                {
+                    options.push(session.target.clone());
+                }
+            }
+            SlotTarget::Unassigned | SlotTarget::Master => {}
+        }
+    }
+    if !matches!(current, SlotTarget::Unassigned | SlotTarget::Master)
+        && !options.iter().any(|option| option.key() == current.key())
+    {
+        options.push(current.clone());
+    }
+    options
+}
+
+fn banner(ui: &mut egui::Ui, fill: Color32, text: &str) {
+    Frame::none()
+        .fill(fill)
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::same(10.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(13.0));
+        });
+    ui.add_space(8.0);
+}
+
+fn open_folder(file: &std::path::Path) {
+    let dir = file.parent().unwrap_or(file);
+    #[cfg(windows)]
+    let mut command = std::process::Command::new("explorer");
+    #[cfg(not(windows))]
+    let mut command = std::process::Command::new("xdg-open");
+    let _ = command.arg(dir).spawn();
+}
+
+fn apply_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(10.0, 6.0);
+    style.visuals.dark_mode = true;
+    style.visuals.window_fill = Color32::from_rgb(22, 23, 26);
+    style.visuals.panel_fill = Color32::from_rgb(22, 23, 26);
+    style.visuals.extreme_bg_color = Color32::from_rgb(16, 17, 19);
+    style.visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(32, 34, 38);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(58, 60, 66);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(64, 60, 52);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(208, 138, 58);
+    style.visuals.selection.bg_fill = Color32::from_rgb(208, 138, 58);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(208, 138, 58));
+    style.visuals.override_text_color = Some(Color32::from_rgb(236, 230, 220));
+    style.visuals.widgets.inactive.fg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgb(236, 230, 220));
+    style.visuals.widgets.hovered.fg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgb(255, 248, 236));
+    ctx.set_style(style);
+}

@@ -1,0 +1,12 @@
+# Let the logged-in user talk to Beacn control surfaces.
+# Install:
+#   sudo cp packaging/50-beacn-lite.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+# Then unplug and replug the mixer.
+
+# Beacn Mix
+SUBSYSTEM=="usb", ATTR{idVendor}=="33ae", ATTR{idProduct}=="0004", TAG+="uaccess", MODE="0660"
+
+# Beacn Mix Create
+SUBSYSTEM=="usb", ATTR{idVendor}=="33ae", ATTR{idProduct}=="0007", TAG+="uaccess", MODE="0660"
