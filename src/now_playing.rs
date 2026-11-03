@@ -3,6 +3,17 @@
 //! This uses the system "now playing" info. It does not log into Spotify
 //! and does not need an API key. Other systems report that nothing is playing.
 
+/// Text for the hardware strip. Empty, and the words "Nothing playing",
+/// mean the strip stays off so the dials look like the plain layout.
+pub fn media_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("nothing playing") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 /// Join artist and title the way the hardware screen shows them.
 pub fn format_track(artist: &str, title: &str) -> String {
     let artist = artist.trim();
@@ -82,7 +93,14 @@ fn spotify_line_windows() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_track;
+    use super::{format_track, media_line};
+
+    #[test]
+    fn idle_line_does_not_draw_a_strip() {
+        assert_eq!(media_line(""), None);
+        assert_eq!(media_line("  Nothing playing  "), None);
+        assert_eq!(media_line("Adele — Hello"), Some("Adele — Hello"));
+    }
 
     #[test]
     fn track_line_skips_blank_halves() {

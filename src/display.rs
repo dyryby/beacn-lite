@@ -40,7 +40,7 @@ pub fn render_jpeg(
     render_scene(
         model,
         &Scene {
-            layout: crate::config::ScreenLayout::Classic,
+            layout: crate::config::ScreenLayout::NowPlaying,
             page,
             pages,
             dials,
@@ -123,7 +123,8 @@ pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, St
             draw_text_shadow(&mut image, x, col_w, 220, &label, 3);
             draw_text_shadow(&mut image, x, col_w, 252, &number, 6);
         } else {
-            // Classic, and the top of Now Playing: color bar, icon, centered name, level.
+            // Now Playing: color bar, icon, centered name, level.
+            // With no song, this is the whole screen.
             fill_rect(&mut image, x + 24, 16, col_w - 48, 10, stripe);
             let icon_top = 36u32;
             if let Some(icon) = icon.as_ref() {
@@ -148,10 +149,12 @@ pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, St
         }
     }
 
-    if scene.layout == crate::config::ScreenLayout::NowPlaying && !scene.now_playing.is_empty() {
-        shade(&mut image, 16, 250, DISPLAY_WIDTH - 32, 70);
-        let line = fit_text(scene.now_playing, 42);
-        draw_text_shadow(&mut image, 0, DISPLAY_WIDTH, 270, &line, 3);
+    if scene.layout == crate::config::ScreenLayout::NowPlaying {
+        if let Some(line) = crate::now_playing::media_line(scene.now_playing) {
+            shade(&mut image, 16, 250, DISPLAY_WIDTH - 32, 70);
+            let line = fit_text(line, 42);
+            draw_text_shadow(&mut image, 0, DISPLAY_WIDTH, 270, &line, 3);
+        }
     }
 
     let mut jpeg = Vec::new();
@@ -544,6 +547,41 @@ mod tests {
         );
         assert!(glyph(' ').iter().all(|row| *row == 0));
         assert!(glyph('8').iter().any(|row| *row != 0));
+        let idle = render_scene(
+            DeviceModel::Mix,
+            &Scene {
+                layout: crate::config::ScreenLayout::NowPlaying,
+                page: 0,
+                pages: 1,
+                dials: &dials,
+                background: None,
+                now_playing: "Nothing playing",
+            },
+        )
+        .unwrap();
+        let playing = render_scene(
+            DeviceModel::Mix,
+            &Scene {
+                layout: crate::config::ScreenLayout::NowPlaying,
+                page: 0,
+                pages: 1,
+                dials: &dials,
+                background: None,
+                now_playing: "Adele — Hello",
+            },
+        )
+        .unwrap();
+        let idle_px = image::load_from_memory(&idle).unwrap().to_rgb8();
+        let playing_px = image::load_from_memory(&playing).unwrap().to_rgb8();
+        let idle_band = idle_px.get_pixel(24, 258);
+        let playing_band = playing_px.get_pixel(24, 258);
+        let idle_sum = u16::from(idle_band[0]) + u16::from(idle_band[1]) + u16::from(idle_band[2]);
+        let playing_sum =
+            u16::from(playing_band[0]) + u16::from(playing_band[1]) + u16::from(playing_band[2]);
+        assert!(
+            playing_sum < idle_sum,
+            "a real track should darken the song strip ({playing_band:?} vs idle {idle_band:?})"
+        );
         assert_eq!(fit_text("short", 10), "short");
         assert_eq!(fit_text("abcdefghij", 6), "abcd..");
         let wide = image::DynamicImage::ImageRgb8(RgbImage::from_fn(40, 10, |px, _| {

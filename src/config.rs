@@ -47,7 +47,8 @@ pub struct Settings {
     /// Last folder used by the icon file dialog. Empty means Pictures.
     #[serde(default)]
     pub last_icon_dir: String,
-    /// How the hardware screen is drawn. Missing on old files means Classic.
+    /// How the hardware screen is drawn. Missing on old files means Now Playing.
+    /// A saved `classic` value is the same layout.
     #[serde(default)]
     pub screen_layout: ScreenLayout,
     /// Copied background used by Big Picture mode.
@@ -58,20 +59,30 @@ pub struct Settings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenLayout {
+    /// Dial columns, plus the Windows media line when a song is actually playing.
+    /// Old files stored this as `classic`; that alias loads as Now Playing.
     #[default]
-    Classic,
+    #[serde(alias = "classic")]
+    NowPlaying,
     BigPicture,
     Banner,
-    NowPlaying,
 }
 
 impl ScreenLayout {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Classic => "Classic",
+            Self::NowPlaying => "Now Playing",
             Self::BigPicture => "Big Picture",
             Self::Banner => "Banner",
-            Self::NowPlaying => "Now Playing",
+        }
+    }
+
+    /// Pixel size shown beside the layout picker.
+    pub fn recommended_size(self) -> &'static str {
+        match self {
+            Self::NowPlaying => "Icons 24×24, up to 32×32",
+            Self::BigPicture => "Recommended 800×480",
+            Self::Banner => "Recommended 200×320",
         }
     }
 }
@@ -243,7 +254,7 @@ impl Default for Settings {
             dim_after_secs: default_dim(),
             screen_off_after_secs: 0,
             last_icon_dir: String::new(),
-            screen_layout: ScreenLayout::Classic,
+            screen_layout: ScreenLayout::NowPlaying,
             big_picture_path: String::new(),
         }
     }
@@ -927,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_screen_layout_stays_classic_and_keeps_levels() {
+    fn missing_screen_layout_is_now_playing_and_keeps_levels() {
         let dir = scratch_dir();
         let path = dir.join("config.json");
         fs::write(
@@ -944,7 +955,7 @@ mod tests {
         .unwrap();
         match load(&path).unwrap() {
             LoadOutcome::Loaded { config, .. } => {
-                assert_eq!(config.settings.screen_layout, ScreenLayout::Classic);
+                assert_eq!(config.settings.screen_layout, ScreenLayout::NowPlaying);
                 assert!(config.settings.big_picture_path.is_empty());
                 let slot = &config.profile(DeviceModel::Mix).slots[0];
                 assert_eq!(slot.volume, 42);
@@ -970,6 +981,70 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn classic_layout_loads_as_now_playing_without_resetting_settings() {
+        let dir = scratch_dir();
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r##"{
+                "version": 1,
+                "active_model": "mix",
+                "settings": {
+                    "start_on_login": true,
+                    "volume_step_percent": 3,
+                    "display_brightness": 55,
+                    "button_brightness": 4,
+                    "dim_after_secs": 60,
+                    "screen_off_after_secs": 300,
+                    "last_icon_dir": "C:/Users/me/Pictures",
+                    "screen_layout": "classic",
+                    "big_picture_path": "C:/art/wide.jpg"
+                },
+                "profiles": [{
+                    "model": "mix",
+                    "slots": [{
+                        "label": "MASTER",
+                        "target": {"kind": "master"},
+                        "volume": 42,
+                        "muted": true,
+                        "color": "#112233",
+                        "icon": "discord",
+                        "banner": "C:/art/col.jpg"
+                    }]
+                }]
+            }"##,
+        )
+        .unwrap();
+        let config = match load(&path).unwrap() {
+            LoadOutcome::Loaded { config, .. } => config,
+            other => panic!("classic layout should load, got {other:?}"),
+        };
+        assert_eq!(config.settings.screen_layout, ScreenLayout::NowPlaying);
+        assert!(config.settings.start_on_login);
+        assert_eq!(config.settings.volume_step_percent, 3);
+        assert_eq!(config.settings.display_brightness, 55);
+        assert_eq!(config.settings.button_brightness, 4);
+        assert_eq!(config.settings.dim_after_secs, 60);
+        assert_eq!(config.settings.screen_off_after_secs, 300);
+        assert_eq!(config.settings.last_icon_dir, "C:/Users/me/Pictures");
+        assert_eq!(config.settings.big_picture_path, "C:/art/wide.jpg");
+        let slot = &config.profile(DeviceModel::Mix).slots[0];
+        assert_eq!(slot.volume, 42);
+        assert!(slot.muted);
+        assert_eq!(slot.color, "#112233");
+        assert_eq!(slot.icon, "discord");
+        assert_eq!(slot.banner, "C:/art/col.jpg");
+        assert_eq!(slot.label, "MASTER");
+        save(&path, &config).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["settings"]["screen_layout"], "now_playing");
+        assert_eq!(saved["settings"]["display_brightness"], 55);
+        assert_eq!(saved["profiles"][0]["slots"][0]["volume"], 42);
         let _ = fs::remove_dir_all(dir);
     }
 

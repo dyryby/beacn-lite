@@ -186,11 +186,7 @@ impl BeacnApp {
         let views = dial_views(&self.engine, settings.screen_layout);
         let background = load_background(&settings.big_picture_path);
         let now_playing = if settings.screen_layout == config::ScreenLayout::NowPlaying {
-            if self.now_line.is_empty() {
-                "Nothing playing"
-            } else {
-                self.now_line.as_str()
-            }
+            crate::now_playing::media_line(&self.now_line).unwrap_or("")
         } else {
             ""
         };
@@ -510,7 +506,7 @@ impl BeacnApp {
                     self.dirty = true;
                 }
                 if current == "Custom image" || slot.icon.starts_with(crate::icons::FILE_PREFIX) {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("Choose image...").clicked() {
                             let start =
                                 icon_picker_start(&self.engine.config.settings.last_icon_dir);
@@ -525,6 +521,7 @@ impl BeacnApp {
                                 self.dirty = true;
                             }
                         }
+                        ui.label(size_caption("24×24, up to 32×32"));
                     });
                     let stored_path = slot
                         .icon
@@ -547,6 +544,45 @@ impl BeacnApp {
                         self.engine.import_icon(index, &path);
                         self.icon_drafts.remove(&index);
                         self.dirty = true;
+                    }
+                }
+                if self.engine.config.settings.screen_layout == config::ScreenLayout::Banner {
+                    ui.label(RichText::new("Banner").size(12.0).color(text_secondary()));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Choose image...").clicked() {
+                            let start =
+                                icon_picker_start(&self.engine.config.settings.last_icon_dir);
+                            if let Some(path) = pick_image_file(&start) {
+                                if let Some(folder) = path.parent() {
+                                    if folder != config::config_dir().join("icons") {
+                                        self.engine.set_last_icon_dir(folder);
+                                    }
+                                }
+                                match crate::icons::import_cover(
+                                    &path.display().to_string(),
+                                    200,
+                                    320,
+                                    "banners",
+                                ) {
+                                    Ok(stored) => {
+                                        self.engine.set_banner(index, stored.display().to_string());
+                                        self.engine.icon_notes.remove(&index);
+                                        self.dirty = true;
+                                    }
+                                    Err(err) => {
+                                        self.engine.icon_notes.insert(index, (true, err));
+                                    }
+                                }
+                            }
+                        }
+                        ui.label(size_caption("Recommended 200×320"));
+                    });
+                    if slot.banner.is_empty() {
+                        ui.label(
+                            RichText::new("No banner yet. This dial’s icon is used instead.")
+                                .size(13.0)
+                                .color(text_secondary()),
+                        );
                     }
                 }
                 if let Some((is_error, text)) = self.engine.icon_notes.get(&index) {
@@ -610,18 +646,20 @@ impl BeacnApp {
                 );
                 let layout = self.engine.config.settings.screen_layout;
                 let mut picked = layout;
-                ComboBox::from_id_salt("screen-layout")
-                    .selected_text(layout.label())
-                    .show_ui(ui, |ui| {
-                        for choice in [
-                            config::ScreenLayout::Classic,
-                            config::ScreenLayout::BigPicture,
-                            config::ScreenLayout::Banner,
-                            config::ScreenLayout::NowPlaying,
-                        ] {
-                            ui.selectable_value(&mut picked, choice, choice.label());
-                        }
-                    });
+                ui.horizontal_wrapped(|ui| {
+                    ComboBox::from_id_salt("screen-layout")
+                        .selected_text(layout.label())
+                        .show_ui(ui, |ui| {
+                            for choice in [
+                                config::ScreenLayout::NowPlaying,
+                                config::ScreenLayout::BigPicture,
+                                config::ScreenLayout::Banner,
+                            ] {
+                                ui.selectable_value(&mut picked, choice, choice.label());
+                            }
+                        });
+                    ui.label(size_caption(picked.recommended_size()));
+                });
                 if picked != layout {
                     self.engine.set_screen_layout(picked);
                     self.last_now_playing = Instant::now() - Duration::from_secs(10);
@@ -633,29 +671,33 @@ impl BeacnApp {
                         .color(text_secondary()),
                 );
                 if picked == config::ScreenLayout::BigPicture {
-                    if ui.button("Choose background...").clicked() {
-                        let start =
-                            icon_picker_start(&self.engine.config.settings.last_icon_dir);
-                        if let Some(path) = pick_image_file(&start) {
-                            if let Some(folder) = path.parent() {
-                                self.engine.set_last_icon_dir(folder);
-                            }
-                            match crate::icons::import_cover(
-                                &path.display().to_string(),
-                                800,
-                                480,
-                                "backgrounds",
-                            ) {
-                                Ok(stored) => {
-                                    self.engine.set_big_picture_path(stored.display().to_string());
-                                    self.dirty = true;
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Choose image...").clicked() {
+                            let start =
+                                icon_picker_start(&self.engine.config.settings.last_icon_dir);
+                            if let Some(path) = pick_image_file(&start) {
+                                if let Some(folder) = path.parent() {
+                                    self.engine.set_last_icon_dir(folder);
                                 }
-                                Err(err) => {
-                                    self.engine.config_note = Some(err);
+                                match crate::icons::import_cover(
+                                    &path.display().to_string(),
+                                    800,
+                                    480,
+                                    "backgrounds",
+                                ) {
+                                    Ok(stored) => {
+                                        self.engine
+                                            .set_big_picture_path(stored.display().to_string());
+                                        self.dirty = true;
+                                    }
+                                    Err(err) => {
+                                        self.engine.config_note = Some(err);
+                                    }
                                 }
                             }
                         }
-                    }
+                        ui.label(size_caption("Recommended 800×480"));
+                    });
                     if self.engine.config.settings.big_picture_path.is_empty() {
                         ui.label(
                             RichText::new("No background yet. The dials still show on a dark screen.")
@@ -927,19 +969,20 @@ fn load_background(path: &str) -> Option<image::RgbImage> {
         .map(|image| display::cover_crop(&image, 800, 480))
 }
 
+fn size_caption(size: &str) -> RichText {
+    RichText::new(size).size(13.0).color(text_secondary())
+}
+
 fn layout_hint(layout: config::ScreenLayout) -> &'static str {
     match layout {
-        config::ScreenLayout::Classic => {
-            "Color bar, icon, name, and level. This is the layout you have now."
+        config::ScreenLayout::NowPlaying => {
+            "Color bar, icon, name, and level. Spotify’s song is added when one is playing. No Spotify login."
         }
         config::ScreenLayout::BigPicture => {
             "One picture fills the screen. Names and volumes sit on top of it."
         }
         config::ScreenLayout::Banner => {
             "Each dial uses a tall picture. Without one, its icon is scaled up sharp."
-        }
-        config::ScreenLayout::NowPlaying => {
-            "Classic layout, plus the song Spotify is playing. No Spotify login."
         }
     }
 }
