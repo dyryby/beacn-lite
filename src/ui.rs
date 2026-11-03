@@ -164,10 +164,14 @@ impl BeacnApp {
             return;
         }
         self.last_now_playing = Instant::now();
-        let line = crate::now_playing::spotify_line();
-        if line != self.now_line {
-            self.now_line = line;
-            self.dirty = true;
+        match crate::now_playing::playing_line() {
+            Ok(line) => {
+                if line != self.now_line {
+                    self.now_line = line;
+                    self.dirty = true;
+                }
+            }
+            Err(err) => log::debug!("media session: {err}"),
         }
     }
 
@@ -186,9 +190,14 @@ impl BeacnApp {
         let views = dial_views(&self.engine, settings.screen_layout);
         let background = load_background(&settings.big_picture_path);
         let now_playing = if settings.screen_layout == config::ScreenLayout::NowPlaying {
-            crate::now_playing::media_line(&self.now_line).unwrap_or("")
+            let trimmed = self.now_line.trim();
+            if trimmed.is_empty() {
+                "Nothing playing".to_string()
+            } else {
+                trimmed.to_string()
+            }
         } else {
-            ""
+            String::new()
         };
         let frame = display::render_scene(
             model,
@@ -198,7 +207,7 @@ impl BeacnApp {
                 pages,
                 dials: &views,
                 background: background.as_ref(),
-                now_playing,
+                now_playing: &now_playing,
             },
         )
         .ok();
@@ -560,8 +569,8 @@ impl BeacnApp {
                                 }
                                 match crate::icons::import_cover(
                                     &path.display().to_string(),
-                                    200,
-                                    320,
+                                    display::BANNER_WIDTH,
+                                    display::BANNER_HEIGHT,
                                     "banners",
                                 ) {
                                     Ok(stored) => {
@@ -575,7 +584,9 @@ impl BeacnApp {
                                 }
                             }
                         }
-                        ui.label(size_caption("Recommended 200×320"));
+                        ui.label(size_caption(
+                            &config::ScreenLayout::Banner.recommended_size(),
+                        ));
                     });
                     if slot.banner.is_empty() {
                         ui.label(
@@ -658,7 +669,7 @@ impl BeacnApp {
                                 ui.selectable_value(&mut picked, choice, choice.label());
                             }
                         });
-                    ui.label(size_caption(picked.recommended_size()));
+                    ui.label(size_caption(&picked.recommended_size()));
                 });
                 if picked != layout {
                     self.engine.set_screen_layout(picked);
@@ -929,7 +940,8 @@ fn dial_views(engine: &Engine, layout: config::ScreenLayout) -> Vec<DialView> {
             let [r, g, b] = config::parse_color(&slot.color);
             let banner = if layout == config::ScreenLayout::Banner && !slot.banner.is_empty() {
                 image::open(&slot.banner).ok().map(|image| {
-                    let rgb = display::cover_crop(&image, 200, 320);
+                    let rgb =
+                        display::cover_crop(&image, display::BANNER_WIDTH, display::BANNER_HEIGHT);
                     sprite_from_rgb(&rgb)
                 })
             } else {
@@ -976,7 +988,7 @@ fn size_caption(size: &str) -> RichText {
 fn layout_hint(layout: config::ScreenLayout) -> &'static str {
     match layout {
         config::ScreenLayout::NowPlaying => {
-            "Color bar, icon, name, and level. Spotify’s song is added when one is playing. No Spotify login."
+            "Color bar, icon, name, and level, plus a song bar. It shows whatever is playing, or “Nothing playing”."
         }
         config::ScreenLayout::BigPicture => {
             "One picture fills the screen. Names and volumes sit on top of it."

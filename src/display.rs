@@ -27,9 +27,15 @@ pub struct Scene<'a> {
     pub pages: usize,
     pub dials: &'a [DialView],
     pub background: Option<&'a RgbImage>,
-    /// Empty hides the now-playing strip.
+    /// Track line for Now Playing. Empty or "Nothing playing" keeps the bar
+    /// and shows the idle caption. Ignored by the other layouts.
     pub now_playing: &'a str,
 }
+
+/// Banner art is one column wide and runs from under the color bar to the
+/// name strip. Existing pictures are cover-cropped to this exact size.
+pub const BANNER_WIDTH: u32 = DISPLAY_WIDTH / 4;
+pub const BANNER_HEIGHT: u32 = 384;
 
 pub fn render_jpeg(
     model: DeviceModel,
@@ -111,20 +117,51 @@ pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, St
             draw_text_shadow(&mut image, x, col_w, 26, &label, 3);
             draw_text_shadow(&mut image, x, col_w, 54, &number, 7);
         } else if banner {
-            let art_top = 28u32;
-            let art_h = 250u32;
+            // The picture fills the column under a thin color bar. Name and
+            // volume sit in a strip along the bottom edge.
             if let Some(art) = art.as_ref() {
-                blit_fitted(&mut image, x + 8, art_top, col_w - 16, art_h, art, false);
+                blit_cover(&mut image, x, BANNER_BAR_H, col_w, BANNER_HEIGHT, art);
             } else if let Some(icon) = icon.as_ref() {
-                blit_fitted(&mut image, x + 8, art_top, col_w - 16, art_h, icon, true);
+                blit_fitted(
+                    &mut image,
+                    x,
+                    BANNER_BAR_H,
+                    col_w,
+                    BANNER_HEIGHT,
+                    icon,
+                    true,
+                );
             }
-            fill_rect(&mut image, x + 16, 12, col_w - 32, 8, stripe);
-            shade(&mut image, x + 8, 210, col_w - 16, 90);
-            draw_text_shadow(&mut image, x, col_w, 220, &label, 3);
-            draw_text_shadow(&mut image, x, col_w, 252, &number, 6);
+            fill_rect(&mut image, x, 0, col_w, BANNER_BAR_H, stripe);
+            fill_rect(
+                &mut image,
+                x,
+                BANNER_STRIP_Y,
+                col_w,
+                BANNER_STRIP_H,
+                [22, 24, 30],
+            );
+            draw_text_centered(
+                &mut image,
+                x,
+                col_w,
+                BANNER_STRIP_Y + 10,
+                &label,
+                3,
+                [236, 236, 236],
+            );
+            draw_text_centered(
+                &mut image,
+                x,
+                col_w,
+                BANNER_STRIP_Y + 36,
+                &number,
+                6,
+                num_color,
+            );
         } else {
             // Now Playing: color bar, icon, centered name, level.
-            // With no song, this is the whole screen.
+            // The song bar is drawn once, under all four columns.
             fill_rect(&mut image, x + 24, 16, col_w - 48, 10, stripe);
             let icon_top = 36u32;
             if let Some(icon) = icon.as_ref() {
@@ -150,11 +187,7 @@ pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, St
     }
 
     if scene.layout == crate::config::ScreenLayout::NowPlaying {
-        if let Some(line) = crate::now_playing::media_line(scene.now_playing) {
-            shade(&mut image, 16, 250, DISPLAY_WIDTH - 32, 70);
-            let line = fit_text(line, 42);
-            draw_text_shadow(&mut image, 0, DISPLAY_WIDTH, 270, &line, 3);
-        }
+        draw_now_playing_bar(&mut image, scene.now_playing);
     }
 
     let mut jpeg = Vec::new();
@@ -167,6 +200,124 @@ pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, St
         )
         .map_err(|err| err.to_string())?;
     Ok(jpeg)
+}
+
+const BANNER_BAR_H: u32 = 8;
+const BANNER_STRIP_Y: u32 = BANNER_BAR_H + BANNER_HEIGHT;
+const BANNER_STRIP_H: u32 = DISPLAY_HEIGHT - BANNER_STRIP_Y;
+
+/// Song strip above the level meters. Same rectangle when idle and when a
+/// track is playing, so the columns do not jump.
+const NOW_BAR_Y: u32 = 304;
+const NOW_BAR_H: u32 = 84;
+const NOW_BAR_FILL: [u8; 3] = [46, 54, 70];
+
+fn draw_now_playing_bar(image: &mut RgbImage, line: &str) {
+    fill_rect(image, 0, NOW_BAR_Y, DISPLAY_WIDTH, NOW_BAR_H, NOW_BAR_FILL);
+    fill_rect(image, 0, NOW_BAR_Y, DISPLAY_WIDTH, 3, [168, 176, 190]);
+    let idle = crate::now_playing::media_line(line).is_none();
+    let text_color = if idle {
+        [132, 140, 154]
+    } else {
+        [244, 244, 244]
+    };
+    let note_color = if idle {
+        [110, 118, 132]
+    } else {
+        [214, 220, 230]
+    };
+    let scale = 4u32;
+    let note_scale = 2u32;
+    let note_h = NOTE_H * note_scale;
+    let text = if idle {
+        "Nothing playing".to_string()
+    } else {
+        let room = ((DISPLAY_WIDTH.saturating_sub(96)) / (6 * scale)) as usize;
+        fit_text(line.trim(), room.max(8))
+    };
+    let text_h = 7 * scale;
+    let text_y = NOW_BAR_Y + NOW_BAR_H.saturating_sub(text_h) / 2;
+    let note_y = NOW_BAR_Y + NOW_BAR_H.saturating_sub(note_h) / 2;
+    let note_x = 28u32;
+    let text_x = 64u32;
+    draw_note(image, note_x, note_y, note_scale, note_color);
+    draw_text(image, text_x, text_y, &text, scale, text_color);
+}
+
+const NOTE_H: u32 = 13;
+
+/// Eighth note, 9 wide. Each row is nine 0/1 pixels, left to right.
+fn draw_note(image: &mut RgbImage, x: u32, y: u32, scale: u32, color: [u8; 3]) {
+    const ROWS: [[u8; 9]; 13] = [
+        [0, 0, 0, 1, 1, 1, 1, 0, 0],
+        [0, 0, 0, 1, 1, 1, 1, 1, 0],
+        [0, 0, 0, 1, 1, 0, 1, 1, 0],
+        [0, 0, 0, 1, 1, 0, 0, 0, 0],
+        [0, 0, 0, 1, 1, 0, 0, 0, 0],
+        [0, 0, 0, 1, 1, 0, 0, 0, 0],
+        [0, 0, 0, 1, 1, 0, 0, 0, 0],
+        [0, 0, 1, 1, 1, 0, 0, 0, 0],
+        [0, 1, 1, 0, 1, 1, 0, 0, 0],
+        [1, 1, 0, 0, 0, 1, 1, 0, 0],
+        [1, 1, 0, 0, 0, 1, 1, 0, 0],
+        [0, 1, 1, 0, 1, 1, 0, 0, 0],
+        [0, 0, 1, 1, 1, 0, 0, 0, 0],
+    ];
+    let scale = scale.max(1);
+    for (row, bits) in ROWS.iter().enumerate() {
+        for (col, bit) in bits.iter().enumerate() {
+            if *bit == 0 {
+                continue;
+            }
+            fill_rect(
+                image,
+                x + col as u32 * scale,
+                y + row as u32 * scale,
+                scale,
+                scale,
+                color,
+            );
+        }
+    }
+}
+
+fn blit_cover(image: &mut RgbImage, x: u32, y: u32, box_w: u32, box_h: u32, sprite: &Sprite) {
+    if sprite.width == 0 || sprite.height == 0 || box_w == 0 || box_h == 0 {
+        return;
+    }
+    let scale = (box_w as f32 / sprite.width as f32).max(box_h as f32 / sprite.height as f32);
+    let drawn_w = (sprite.width as f32 * scale).ceil().max(box_w as f32);
+    let drawn_h = (sprite.height as f32 * scale).ceil().max(box_h as f32);
+    let x0 = (drawn_w - box_w as f32) / 2.0;
+    let y0 = (drawn_h - box_h as f32) / 2.0;
+    let (width, height) = image.dimensions();
+    for row in 0..box_h {
+        for col in 0..box_w {
+            let src_x = ((col as f32 + x0) / scale) as u32;
+            let src_y = ((row as f32 + y0) / scale) as u32;
+            let src_x = src_x.min(sprite.width - 1);
+            let src_y = src_y.min(sprite.height - 1);
+            let i = ((src_y * sprite.width + src_x) * 4) as usize;
+            let alpha = sprite.rgba.get(i + 3).copied().unwrap_or(0);
+            if alpha < 128 {
+                continue;
+            }
+            let dest_px = x + col;
+            let dest_py = y + row;
+            if dest_px >= width || dest_py >= height {
+                continue;
+            }
+            image.put_pixel(
+                dest_px,
+                dest_py,
+                Rgb([
+                    sprite.rgba[i],
+                    sprite.rgba.get(i + 1).copied().unwrap_or(0),
+                    sprite.rgba.get(i + 2).copied().unwrap_or(0),
+                ]),
+            );
+        }
+    }
 }
 
 fn clip_chars(text: &str, max: usize) -> String {
@@ -573,14 +724,39 @@ mod tests {
         .unwrap();
         let idle_px = image::load_from_memory(&idle).unwrap().to_rgb8();
         let playing_px = image::load_from_memory(&playing).unwrap().to_rgb8();
-        let idle_band = idle_px.get_pixel(24, 258);
-        let playing_band = playing_px.get_pixel(24, 258);
-        let idle_sum = u16::from(idle_band[0]) + u16::from(idle_band[1]) + u16::from(idle_band[2]);
+        let idle_bar = idle_px.get_pixel(6, NOW_BAR_Y + 10);
+        let playing_bar = playing_px.get_pixel(6, NOW_BAR_Y + 10);
+        let idle_sum = u16::from(idle_bar[0]) + u16::from(idle_bar[1]) + u16::from(idle_bar[2]);
         let playing_sum =
-            u16::from(playing_band[0]) + u16::from(playing_band[1]) + u16::from(playing_band[2]);
+            u16::from(playing_bar[0]) + u16::from(playing_bar[1]) + u16::from(playing_bar[2]);
         assert!(
-            playing_sum < idle_sum,
-            "a real track should darken the song strip ({playing_band:?} vs idle {idle_band:?})"
+            idle_sum > 90 && playing_sum > 90,
+            "the song bar stays up when nothing is playing ({idle_bar:?}) and while a track plays ({playing_bar:?})"
+        );
+        assert!(
+            idle_sum.abs_diff(playing_sum) < 40,
+            "idle and playing use the same bar ({idle_bar:?} vs {playing_bar:?})"
+        );
+        assert!(
+            NOW_BAR_Y + NOW_BAR_H <= 400,
+            "the song bar must stop above the level meters"
+        );
+        let idle_meter = idle_px.get_pixel(40, 410);
+        let playing_meter = playing_px.get_pixel(40, 410);
+        assert!(
+            idle_meter[0] > 140 && playing_meter[0] > 140,
+            "level meters stay put under the song bar ({idle_meter:?}, {playing_meter:?})"
+        );
+        let changed = idle_px
+            .pixels()
+            .zip(playing_px.pixels())
+            .skip((NOW_BAR_Y as usize) * DISPLAY_WIDTH as usize)
+            .take((NOW_BAR_H as usize) * DISPLAY_WIDTH as usize)
+            .filter(|(idle_pixel, playing_pixel)| idle_pixel != playing_pixel)
+            .count();
+        assert!(
+            changed > 30,
+            "the caption should change inside the same bar, changed pixels {changed}"
         );
         assert_eq!(fit_text("short", 10), "short");
         assert_eq!(fit_text("abcdefghij", 6), "abcd..");
@@ -595,5 +771,59 @@ mod tests {
         assert_eq!(covered.dimensions(), (10, 10));
         assert!(covered.get_pixel(1, 5)[0] > 200);
         assert!(covered.get_pixel(8, 5)[2] > 200);
+    }
+
+    #[test]
+    fn banner_art_fills_the_column_above_the_bottom_strip() {
+        let mut rgba = Vec::new();
+        for _ in 0..(8 * 4) {
+            rgba.extend_from_slice(&[20, 220, 40, 255]);
+        }
+        let art = Sprite {
+            width: 8,
+            height: 4,
+            rgba,
+        };
+        let dials = vec![DialView {
+            label: "Game".into(),
+            volume: 70,
+            muted: false,
+            color: [208, 138, 58],
+            assigned: true,
+            icon: None,
+            banner: Some(art),
+        }];
+        let jpeg = render_scene(
+            DeviceModel::Mix,
+            &Scene {
+                layout: crate::config::ScreenLayout::Banner,
+                page: 0,
+                pages: 1,
+                dials: &dials,
+                background: None,
+                now_playing: "",
+            },
+        )
+        .unwrap();
+        let decoded = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        assert_eq!(BANNER_WIDTH, 200);
+        assert_eq!(BANNER_HEIGHT, 384);
+        assert_eq!(BANNER_STRIP_Y, 392);
+        let high = decoded.get_pixel(100, 40);
+        let low = decoded.get_pixel(100, 360);
+        assert!(
+            high[1] > 150 && low[1] > 150,
+            "banner art should fill from under the color bar to the bottom strip ({high:?}, {low:?})"
+        );
+        let strip = decoded.get_pixel(20, 450);
+        assert!(
+            strip[1] < 80,
+            "name strip covers the bottom, pixel was {strip:?}"
+        );
+        let bar = decoded.get_pixel(100, 3);
+        assert!(
+            bar[0] > bar[1] && bar[0] > 120,
+            "color bar stays on top of the picture ({bar:?})"
+        );
     }
 }

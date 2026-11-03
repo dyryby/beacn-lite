@@ -78,11 +78,15 @@ impl ScreenLayout {
     }
 
     /// Pixel size shown beside the layout picker.
-    pub fn recommended_size(self) -> &'static str {
+    pub fn recommended_size(self) -> String {
         match self {
-            Self::NowPlaying => "Icons 24×24, up to 32×32",
-            Self::BigPicture => "Recommended 800×480",
-            Self::Banner => "Recommended 200×320",
+            Self::NowPlaying => "Icons 24×24, up to 32×32".to_string(),
+            Self::BigPicture => "Recommended 800×480".to_string(),
+            Self::Banner => format!(
+                "Recommended {}×{}",
+                crate::display::BANNER_WIDTH,
+                crate::display::BANNER_HEIGHT
+            ),
         }
     }
 }
