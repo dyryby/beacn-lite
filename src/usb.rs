@@ -27,7 +27,6 @@ pub struct ConnectedDevice {
 #[derive(Debug, Clone)]
 pub struct DesiredOutput {
     pub display_brightness: u8,
-    pub button_brightness: u8,
     pub dim_after_secs: u16,
     /// `0` means the app never blanks the screen.
     pub screen_off_after_secs: u16,
@@ -40,7 +39,6 @@ impl Default for DesiredOutput {
     fn default() -> Self {
         Self {
             display_brightness: 40,
-            button_brightness: 8,
             dim_after_secs: 180,
             screen_off_after_secs: 0,
             leds: Vec::new(),
@@ -210,13 +208,8 @@ pub fn drive_session(
         // Screen redraws are not knob activity. Resetting the idle clock here
         // kept the backlight at full brightness forever.
         if snapshot.generation != applied_gen {
-            if panel == IdlePanel::Off {
-                write_simple(session, &SimpleCommand::SetEnabled(true))?;
-            }
-            write_simple(
-                session,
-                &SimpleCommand::SetButtonBrightness(snapshot.button_brightness),
-            )?;
+            // A new frame, including a scrolling title, is not a reason to
+            // wake a dim or blank panel.
             for (led, color) in &snapshot.leds {
                 write_simple(
                     session,
@@ -232,19 +225,20 @@ pub fn drive_session(
             write_simple(session, &SimpleCommand::Ping)?;
             apply_panel(session, panel, snapshot.display_brightness)?;
             applied_gen = snapshot.generation;
-        } else {
-            let next = idle_panel(
-                last_activity.elapsed().as_secs(),
-                snapshot.dim_after_secs,
-                snapshot.screen_off_after_secs,
-            );
-            if next != panel {
-                if panel == IdlePanel::Off && next != IdlePanel::Off {
-                    write_simple(session, &SimpleCommand::SetEnabled(true))?;
-                }
-                apply_panel(session, next, snapshot.display_brightness)?;
-                panel = next;
+        }
+        // Idle still advances while frames are being sent, so a scrolling
+        // title does not hold the backlight on.
+        let next = idle_panel(
+            last_activity.elapsed().as_secs(),
+            snapshot.dim_after_secs,
+            snapshot.screen_off_after_secs,
+        );
+        if next != panel {
+            if panel == IdlePanel::Off && next != IdlePanel::Off {
+                write_simple(session, &SimpleCommand::SetEnabled(true))?;
             }
+            apply_panel(session, next, snapshot.display_brightness)?;
+            panel = next;
         }
 
         let report = if notify {
@@ -538,7 +532,6 @@ mod tests {
         let desired = Mutex::new(DesiredOutput {
             generation: 1,
             display_brightness: 40,
-            button_brightness: 8,
             dim_after_secs: 180,
             screen_off_after_secs: 0,
             leds: vec![(LedId::Dial1, Rgba::new(1, 2, 3))],
@@ -594,6 +587,13 @@ mod tests {
             .iter()
             .any(|w| w.len() == 1024 && w[3] == 0x50));
         assert!(session.writes.iter().any(|w| w == &[0, 0, 0, 0xf1]));
+        assert!(
+            session
+                .writes
+                .iter()
+                .all(|packet| packet.get(0..4) != Some(&[1, 7, 0, 4])),
+            "knob brightness is not sent"
+        );
     }
 
     #[test]

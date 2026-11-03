@@ -68,9 +68,10 @@ pub fn clean_user_path(raw: &str) -> String {
     text
 }
 
-/// Read an image, scale it to at most 32×32 with nearest-neighbor, and store
-/// a PNG copy under the config `icons` folder. The dial keeps working if the
-/// original file is moved later.
+/// Read an image and store a PNG copy under the config `icons` folder.
+/// Files that are already 32×32 or smaller are kept pixel-for-pixel. Larger
+/// pictures are kept big enough to fill the dial square, and only shrunk
+/// when they are huge. The dial keeps working if the original file is moved.
 pub fn import_user_icon(raw: &str) -> Result<std::path::PathBuf, String> {
     let path = clean_user_path(raw);
     if path.is_empty() {
@@ -227,8 +228,8 @@ fn decode_image_bytes(bytes: &[u8]) -> Result<Sprite, String> {
     if width > 8192 || height > 8192 {
         return Err("That image is larger than 8192 pixels. Pick a smaller file.".into());
     }
-    let image = if width > 32 || height > 32 {
-        image.resize(32, 32, FilterType::Nearest)
+    let image = if width.max(height) > 512 {
+        image.resize(512, 512, FilterType::Triangle)
     } else {
         image
     };
@@ -341,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_png_scales_down_with_nearest_neighbor() {
+    fn custom_png_keeps_small_pixels_and_large_photos() {
         let dir = std::env::temp_dir().join(format!("beacn-icon-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("blob.png");
@@ -358,7 +359,14 @@ mod tests {
         let sprite = load_sprite(&format!("file:{}", path.display()))
             .unwrap()
             .unwrap();
-        assert!(sprite.width <= 32 && sprite.height <= 32);
+        assert_eq!((sprite.width, sprite.height), (64, 64));
+        let tiny_path = dir.join("tiny.png");
+        let tiny = image::RgbaImage::from_pixel(16, 16, image::Rgba([1, 2, 3, 255]));
+        tiny.save(&tiny_path).unwrap();
+        let tiny_sprite = load_sprite(&format!("file:{}", tiny_path.display()))
+            .unwrap()
+            .unwrap();
+        assert_eq!((tiny_sprite.width, tiny_sprite.height), (16, 16));
         let missing = load_sprite(r#"file:"C:\no\such\icon.png""#).unwrap_err();
         assert!(
             missing.contains("Can't find") || missing.contains("Can't open"),

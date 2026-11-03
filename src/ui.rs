@@ -25,6 +25,8 @@ pub struct BeacnApp {
     icon_drafts: HashMap<usize, String>,
     now_line: String,
     last_now_playing: Instant,
+    marquee_anchor: Instant,
+    marquee_offset: u32,
     #[cfg(windows)]
     tray: Option<WindowsTray>,
 }
@@ -68,6 +70,8 @@ impl BeacnApp {
             icon_drafts: HashMap::new(),
             now_line: String::new(),
             last_now_playing: Instant::now() - Duration::from_secs(10),
+            marquee_anchor: Instant::now(),
+            marquee_offset: 0,
             #[cfg(windows)]
             tray: None,
         }
@@ -82,6 +86,7 @@ impl eframe::App for BeacnApp {
             self.last_sync = Instant::now();
         }
         self.refresh_now_playing();
+        self.tick_marquee();
         self.publish_device();
         #[cfg(windows)]
         self.pump_tray(ctx);
@@ -168,10 +173,26 @@ impl BeacnApp {
             Ok(line) => {
                 if line != self.now_line {
                     self.now_line = line;
+                    self.marquee_anchor = Instant::now();
+                    self.marquee_offset = 0;
                     self.dirty = true;
                 }
             }
             Err(err) => log::debug!("media session: {err}"),
+        }
+    }
+
+    fn tick_marquee(&mut self) {
+        if self.engine.config.settings.screen_layout != config::ScreenLayout::NowPlaying {
+            return;
+        }
+        let offset = display::marquee_offset(
+            self.marquee_anchor.elapsed().as_millis() as u64,
+            &self.now_line,
+        );
+        if offset != self.marquee_offset {
+            self.marquee_offset = offset;
+            self.dirty = true;
         }
     }
 
@@ -208,13 +229,13 @@ impl BeacnApp {
                 dials: &views,
                 background: background.as_ref(),
                 now_playing: &now_playing,
+                scroll_px: self.marquee_offset,
             },
         )
         .ok();
         let mut desired = usb::lock_desired(&self.usb.desired);
         desired.leds = leds;
         desired.display_brightness = settings.display_brightness;
-        desired.button_brightness = settings.button_brightness;
         desired.dim_after_secs = settings.dim_after_secs;
         desired.screen_off_after_secs = settings.screen_off_after_secs;
         if frame.is_some() {
@@ -530,7 +551,9 @@ impl BeacnApp {
                                 self.dirty = true;
                             }
                         }
-                        ui.label(size_caption("32×32 source, about 96px on screen"));
+                        ui.label(size_caption(
+                            &config::ScreenLayout::NowPlaying.recommended_size(),
+                        ));
                     });
                     let stored_path = slot
                         .icon
@@ -674,6 +697,8 @@ impl BeacnApp {
                 if picked != layout {
                     self.engine.set_screen_layout(picked);
                     self.last_now_playing = Instant::now() - Duration::from_secs(10);
+                    self.marquee_anchor = Instant::now();
+                    self.marquee_offset = 0;
                     self.dirty = true;
                 }
                 ui.label(
@@ -723,14 +748,6 @@ impl BeacnApp {
                     .changed()
                 {
                     self.engine.set_display_brightness(display);
-                    self.dirty = true;
-                }
-                let mut buttons = self.engine.config.settings.button_brightness;
-                if ui
-                    .add(Slider::new(&mut buttons, 0..=10).text("knob light brightness"))
-                    .changed()
-                {
-                    self.engine.set_button_brightness(buttons);
                     self.dirty = true;
                 }
                 ui.label(

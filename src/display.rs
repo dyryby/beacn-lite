@@ -30,12 +30,18 @@ pub struct Scene<'a> {
     /// Track line for Now Playing. Empty or "Nothing playing" keeps the bar
     /// and shows the idle caption. Ignored by the other layouts.
     pub now_playing: &'a str,
+    /// Horizontal marquee shift for a title that does not fit. Zero holds still.
+    pub scroll_px: u32,
 }
 
 /// Banner art is one column wide and runs from under the color bar to the
 /// name strip. Existing pictures are cover-cropped to this exact size.
 pub const BANNER_WIDTH: u32 = DISPLAY_WIDTH / 4;
 pub const BANNER_HEIGHT: u32 = 384;
+
+/// Now Playing art is a square the same width as that dial's color bar.
+/// The bar is inset 24px from each side of the 200px column, so this is 152.
+pub const NP_SQUARE: u32 = (DISPLAY_WIDTH / 4) - 48;
 
 pub fn render_jpeg(
     model: DeviceModel,
@@ -52,6 +58,7 @@ pub fn render_jpeg(
             dials,
             background: None,
             now_playing: "",
+            scroll_px: 0,
         },
     )
 }
@@ -162,22 +169,10 @@ pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, St
         } else {
             // Now Playing, top to bottom: color bar, large icon, name,
             // volume, then the song bar and the level meters.
-            fill_rect(
-                &mut image,
-                x + 24,
-                NP_COLOR_Y,
-                col_w - 48,
-                NP_COLOR_H,
-                stripe,
-            );
+            let art_x = x + NP_BAR_INSET;
+            fill_rect(&mut image, art_x, NP_COLOR_Y, NP_SQUARE, NP_COLOR_H, stripe);
             if let Some(icon) = icon.as_ref() {
-                let scale = icon_scale(icon);
-                let drawn_w = icon.width * scale;
-                let drawn_h = icon.height * scale;
-                let slot_h = NP_NAME_Y.saturating_sub(10 + NP_ICON_TOP);
-                let icon_x = x + col_w.saturating_sub(drawn_w) / 2;
-                let icon_y = NP_ICON_TOP + slot_h.saturating_sub(drawn_h) / 2;
-                blit_sprite(&mut image, icon_x, icon_y, icon, scale);
+                draw_dial_square(&mut image, art_x, NP_ICON_TOP, icon);
             }
             draw_text_centered(
                 &mut image,
@@ -198,8 +193,8 @@ pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, St
                 num_color,
             );
 
-            let bar_x = x + 24;
-            let bar_w = col_w - 48;
+            let bar_x = x + NP_BAR_INSET;
+            let bar_w = NP_SQUARE;
             fill_rect(
                 &mut image,
                 bar_x,
@@ -216,7 +211,7 @@ pub fn render_scene(model: DeviceModel, scene: &Scene<'_>) -> Result<Vec<u8>, St
     }
 
     if scene.layout == crate::config::ScreenLayout::NowPlaying {
-        draw_now_playing_bar(&mut image, scene.now_playing);
+        draw_now_playing_bar(&mut image, scene.now_playing, scene.scroll_px);
     }
 
     let mut jpeg = Vec::new();
@@ -235,25 +230,88 @@ const BANNER_BAR_H: u32 = 8;
 const BANNER_STRIP_Y: u32 = BANNER_BAR_H + BANNER_HEIGHT;
 const BANNER_STRIP_H: u32 = DISPLAY_HEIGHT - BANNER_STRIP_Y;
 
-/// Now Playing column. The icon slot is the space between the color bar and
-/// the name. Volume sits on the song bar, and the meters sit under that bar.
-const NP_COLOR_Y: u32 = 8;
+/// Now Playing column. The square matches the color bar. Volume digits and
+/// the meters give up a little height so the square can stay full size.
+const NP_BAR_INSET: u32 = 24;
+const NP_COLOR_Y: u32 = 6;
 const NP_COLOR_H: u32 = 8;
-const NP_ICON_TOP: u32 = 22;
-const NP_ICON_MAX: u32 = 112;
-const NP_NAME_Y: u32 = 208;
+const NP_ICON_TOP: u32 = NP_COLOR_Y + NP_COLOR_H + 8;
+const NP_NAME_Y: u32 = NP_ICON_TOP + NP_SQUARE + 8;
 const NP_NAME_SCALE: u32 = 3;
-const NP_VOL_Y: u32 = 238;
-const NP_VOL_SCALE: u32 = 8;
-const NP_METER_Y: u32 = 400;
-const NP_METER_H: u32 = 28;
+const NP_VOL_SCALE: u32 = 6;
+const NP_VOL_Y: u32 = NP_NAME_Y + 7 * NP_NAME_SCALE + 6;
+const NP_METER_H: u32 = 22;
+const NP_METER_Y: u32 = DISPLAY_HEIGHT - 4 - NP_METER_H;
 
 /// Song strip. Same rectangle when idle and when a track is playing.
-const NOW_BAR_Y: u32 = 302;
-const NOW_BAR_H: u32 = 86;
+/// It runs from just under the volume numbers to just above the meters.
+const NOW_BAR_Y: u32 = NP_VOL_Y + 7 * NP_VOL_SCALE + 6;
+const NOW_BAR_H: u32 = NP_METER_Y - 8 - NOW_BAR_Y;
 const NOW_BAR_FILL: [u8; 3] = [46, 54, 70];
+const NP_TEXT_X: u32 = 64;
+const NP_TEXT_SCALE: u32 = 4;
+const NP_TEXT_RIGHT: u32 = 12;
 
-fn draw_now_playing_bar(image: &mut RgbImage, line: &str) {
+/// Pause, then crawl. A full JPEG cannot be sent at a film frame rate, so the
+/// title steps 6px at a time, which is 24px per second at four frames a second.
+pub const MARQUEE_PAUSE_START_MS: u64 = 2_000;
+pub const MARQUEE_PAUSE_END_MS: u64 = 800;
+pub const MARQUEE_SPEED_PX_PER_SEC: u32 = 24;
+pub const MARQUEE_STEP_PX: u32 = 6;
+pub const MARQUEE_GAP_PX: u32 = 48;
+
+fn now_playing_view_px() -> u32 {
+    DISPLAY_WIDTH.saturating_sub(NP_TEXT_X + NP_TEXT_RIGHT)
+}
+
+fn marquee_text_px(text: &str) -> u32 {
+    text.chars().count() as u32 * 6 * NP_TEXT_SCALE
+}
+
+/// Shift for the song line. Text that fits the bar returns 0 for any time.
+pub fn marquee_offset(elapsed_ms: u64, line: &str) -> u32 {
+    let idle = crate::now_playing::media_line(line).is_none();
+    let text = if idle {
+        "Nothing playing".to_string()
+    } else {
+        panel_text(line)
+    };
+    let text_px = marquee_text_px(&text);
+    let view = now_playing_view_px();
+    if text_px <= view || MARQUEE_SPEED_PX_PER_SEC == 0 {
+        return 0;
+    }
+    let travel = text_px - view;
+    let wrap = text_px + MARQUEE_GAP_PX;
+    let speed = u64::from(MARQUEE_SPEED_PX_PER_SEC);
+    let ms_to_end = (u64::from(travel) * 1000).div_ceil(speed);
+    let ms_rest = (u64::from(wrap.saturating_sub(travel)) * 1000).div_ceil(speed.max(1));
+    let cycle = MARQUEE_PAUSE_START_MS + ms_to_end + MARQUEE_PAUSE_END_MS + ms_rest;
+    let t = elapsed_ms % cycle.max(1);
+    let raw = if t < MARQUEE_PAUSE_START_MS {
+        0
+    } else {
+        let t = t - MARQUEE_PAUSE_START_MS;
+        if t < ms_to_end {
+            ((t * speed) / 1000) as u32
+        } else {
+            let t = t - ms_to_end;
+            if t < MARQUEE_PAUSE_END_MS {
+                travel
+            } else {
+                let t = t - MARQUEE_PAUSE_END_MS;
+                travel.saturating_add(((t * speed) / 1000) as u32)
+            }
+        }
+    };
+    if raw == 0 || raw == travel {
+        raw
+    } else {
+        (raw / MARQUEE_STEP_PX) * MARQUEE_STEP_PX
+    }
+}
+
+fn draw_now_playing_bar(image: &mut RgbImage, line: &str, scroll_px: u32) {
     fill_rect(image, 0, NOW_BAR_Y, DISPLAY_WIDTH, NOW_BAR_H, NOW_BAR_FILL);
     fill_rect(image, 0, NOW_BAR_Y, DISPLAY_WIDTH, 3, [168, 176, 190]);
     let idle = crate::now_playing::media_line(line).is_none();
@@ -267,22 +325,46 @@ fn draw_now_playing_bar(image: &mut RgbImage, line: &str) {
     } else {
         [214, 220, 230]
     };
-    let scale = 4u32;
     let note_scale = 2u32;
     let note_h = NOTE_H * note_scale;
     let text = if idle {
         "Nothing playing".to_string()
     } else {
-        let room = ((DISPLAY_WIDTH.saturating_sub(96)) / (6 * scale)) as usize;
-        fit_text(line, room.max(8))
+        panel_text(line)
     };
-    let text_h = 7 * scale;
+    let text_h = 7 * NP_TEXT_SCALE;
     let text_y = NOW_BAR_Y + NOW_BAR_H.saturating_sub(text_h) / 2;
     let note_y = NOW_BAR_Y + NOW_BAR_H.saturating_sub(note_h) / 2;
     let note_x = 28u32;
-    let text_x = 64u32;
+    draw_text_clipped(
+        image,
+        NP_TEXT_X as i32 - scroll_px as i32,
+        text_y as i32,
+        &text,
+        NP_TEXT_SCALE,
+        text_color,
+        NP_TEXT_X as i32,
+        DISPLAY_WIDTH as i32,
+        NOW_BAR_Y as i32,
+        (NOW_BAR_Y + NOW_BAR_H) as i32,
+    );
+    let text_px = marquee_text_px(&text);
+    if text_px > now_playing_view_px() {
+        let repeat_x = NP_TEXT_X as i32 - scroll_px as i32 + text_px as i32 + MARQUEE_GAP_PX as i32;
+        draw_text_clipped(
+            image,
+            repeat_x,
+            text_y as i32,
+            &text,
+            NP_TEXT_SCALE,
+            text_color,
+            NP_TEXT_X as i32,
+            DISPLAY_WIDTH as i32,
+            NOW_BAR_Y as i32,
+            (NOW_BAR_Y + NOW_BAR_H) as i32,
+        );
+    }
     draw_note(image, note_x, note_y, note_scale, note_color);
-    draw_text(image, text_x, text_y, &text, scale, text_color);
 }
 
 const NOTE_H: u32 = 13;
@@ -566,9 +648,27 @@ fn draw_text_centered(
     draw_text(image, x, y, text, scale, color);
 }
 
-fn icon_scale(icon: &Sprite) -> u32 {
-    let longest = icon.width.max(icon.height).max(1);
-    (NP_ICON_MAX / longest).max(1)
+/// Pixel art (32×32 and smaller) stays blocky and is centered in the square.
+/// A larger picture is cropped to fill the square with smooth scaling.
+fn draw_dial_square(image: &mut RgbImage, x: u32, y: u32, sprite: &Sprite) {
+    let longest = sprite.width.max(sprite.height);
+    if longest <= 32 {
+        let scale = (NP_SQUARE / sprite.width.max(1))
+            .min(NP_SQUARE / sprite.height.max(1))
+            .max(1);
+        let drawn_w = sprite.width * scale;
+        let drawn_h = sprite.height * scale;
+        let dest_x = x + NP_SQUARE.saturating_sub(drawn_w) / 2;
+        let dest_y = y + NP_SQUARE.saturating_sub(drawn_h) / 2;
+        blit_sprite(image, dest_x, dest_y, sprite, scale);
+        return;
+    }
+    let rgba = image::RgbaImage::from_raw(sprite.width, sprite.height, sprite.rgba.clone());
+    let Some(rgba) = rgba else {
+        return;
+    };
+    let covered = cover_crop(&image::DynamicImage::ImageRgba8(rgba), NP_SQUARE, NP_SQUARE);
+    blit_rgb(image, x, y, &covered);
 }
 
 /// Integer scale, one source pixel to a solid block. That is nearest-neighbor.
@@ -597,6 +697,53 @@ fn fill_rect(image: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, color: [u8; 3
         for col in x..x.saturating_add(w).min(width) {
             image.put_pixel(col, row, Rgb(color));
         }
+    }
+}
+
+fn draw_text_clipped(
+    image: &mut RgbImage,
+    x: i32,
+    y: i32,
+    text: &str,
+    scale: u32,
+    color: [u8; 3],
+    clip_x0: i32,
+    clip_x1: i32,
+    clip_y0: i32,
+    clip_y1: i32,
+) {
+    let text = panel_text(text);
+    let scale_i = scale.max(1) as i32;
+    let (width, height) = image.dimensions();
+    let mut cursor = x;
+    for ch in text.chars() {
+        let Some(glyph) = glyph(ch) else {
+            continue;
+        };
+        for row in 0..7 {
+            let bits = glyph[row as usize];
+            for col in 0..5 {
+                if bits & (1 << (4 - col)) == 0 {
+                    continue;
+                }
+                let origin_x = cursor + col as i32 * scale_i;
+                let origin_y = y + row as i32 * scale_i;
+                for dy in 0..scale_i {
+                    for dx in 0..scale_i {
+                        let px = origin_x + dx;
+                        let py = origin_y + dy;
+                        if px < clip_x0 || px >= clip_x1 || py < clip_y0 || py >= clip_y1 {
+                            continue;
+                        }
+                        if px < 0 || py < 0 || px as u32 >= width || py as u32 >= height {
+                            continue;
+                        }
+                        image.put_pixel(px as u32, py as u32, Rgb(color));
+                    }
+                }
+            }
+        }
+        cursor += 6 * scale_i;
     }
 }
 
@@ -830,17 +977,11 @@ mod tests {
             NP_METER_Y >= NOW_BAR_Y + NOW_BAR_H && NP_METER_Y - (NOW_BAR_Y + NOW_BAR_H) <= 16,
             "level meters sit under the song bar without covering it"
         );
-        let icon = Sprite {
-            width: 32,
-            height: 32,
-            rgba: vec![255; 32 * 32 * 4],
-        };
-        let scale = icon_scale(&icon);
-        let drawn = 32 * scale;
-        assert!(
-            (96..=112).contains(&drawn),
-            "a 32px icon should draw at about 96-112px, got {drawn}"
-        );
+        assert_eq!(NP_SQUARE, 152, "square matches the 152px color bar");
+        assert_eq!(NP_ICON_TOP - (NP_COLOR_Y + NP_COLOR_H), 8);
+        assert_eq!(NP_NAME_Y - (NP_ICON_TOP + NP_SQUARE), 8);
+        assert!(NOW_BAR_Y + NOW_BAR_H <= NP_METER_Y);
+        assert!(NP_METER_Y + NP_METER_H <= DISPLAY_HEIGHT);
         let idle = render_scene(
             DeviceModel::Mix,
             &Scene {
@@ -850,6 +991,7 @@ mod tests {
                 dials: &dials,
                 background: None,
                 now_playing: "Nothing playing",
+                scroll_px: 0,
             },
         )
         .unwrap();
@@ -862,6 +1004,7 @@ mod tests {
                 dials: &dials,
                 background: None,
                 now_playing: "Adele — Hello",
+                scroll_px: 0,
             },
         )
         .unwrap();
@@ -880,12 +1023,8 @@ mod tests {
             idle_sum.abs_diff(playing_sum) < 40,
             "idle and playing use the same bar ({idle_bar:?} vs {playing_bar:?})"
         );
-        assert!(
-            NOW_BAR_Y + NOW_BAR_H <= 400,
-            "the song bar must stop above the level meters"
-        );
-        let idle_meter = idle_px.get_pixel(40, 410);
-        let playing_meter = playing_px.get_pixel(40, 410);
+        let idle_meter = idle_px.get_pixel(40, NP_METER_Y + 4);
+        let playing_meter = playing_px.get_pixel(40, NP_METER_Y + 4);
         assert!(
             idle_meter[0] > 140 && playing_meter[0] > 140,
             "level meters stay put under the song bar ({idle_meter:?}, {playing_meter:?})"
@@ -900,6 +1039,16 @@ mod tests {
         assert!(
             changed > 30,
             "the caption should change inside the same bar, changed pixels {changed}"
+        );
+        assert_eq!(marquee_offset(0, "Adele - Hello"), 0);
+        assert_eq!(marquee_offset(9_000, "Adele - Hello"), 0);
+        let long = "THE GOOD HUSBANDS - COLLIDED WITH A VERY LONG SUBTITLE";
+        assert_eq!(marquee_offset(0, long), 0);
+        assert_eq!(marquee_offset(MARQUEE_PAUSE_START_MS - 1, long), 0);
+        let moving = marquee_offset(MARQUEE_PAUSE_START_MS + 400, long);
+        assert!(
+            moving >= MARQUEE_STEP_PX,
+            "scroll should start after the pause, got {moving}"
         );
         assert_eq!(fit_text("short", 10), "short");
         assert_eq!(fit_text("abcdefghij", 6), "abc...");
@@ -945,6 +1094,7 @@ mod tests {
                 dials: &dials,
                 background: None,
                 now_playing: "",
+                scroll_px: 0,
             },
         )
         .unwrap();

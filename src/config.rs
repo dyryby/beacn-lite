@@ -35,6 +35,8 @@ pub struct Settings {
     pub volume_step_percent: u8,
     #[serde(default = "default_display_brightness")]
     pub display_brightness: u8,
+    /// Older files stored a knob-light level here. The Mix has no knob LEDs,
+    /// so the value is kept only so those files still load.
     #[serde(default = "default_button_brightness")]
     pub button_brightness: u8,
     /// Seconds of idle time before the panel dims. `0` means never.
@@ -80,7 +82,11 @@ impl ScreenLayout {
     /// Pixel size shown beside the layout picker.
     pub fn recommended_size(self) -> String {
         match self {
-            Self::NowPlaying => "Icons 32×32, about 96px on screen".to_string(),
+            Self::NowPlaying => format!(
+                "Recommended {}×{}. 32×32 pixel art also works",
+                crate::display::NP_SQUARE,
+                crate::display::NP_SQUARE
+            ),
             Self::BigPicture => "Recommended 800×480".to_string(),
             Self::Banner => format!(
                 "Recommended {}×{}",
