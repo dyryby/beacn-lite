@@ -5,6 +5,7 @@
 //! project (Craig McLure / the GoXLR-utility community). This crate does not
 //! copy that code. See `NOTICE`.
 
+pub mod app_icons;
 pub mod audio;
 pub mod autostart;
 pub mod config;

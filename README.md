@@ -20,13 +20,13 @@ The official app is heavy, it crashes, and it resets configs. Beacn Lite stays i
   - **Now Playing** shows a color bar, your image, the name, and the level, plus a bar for whatever Windows says is playing.
   - **Big Picture** fills the screen with one picture. Names and volumes sit on top.
   - **Banner** gives each dial a tall picture. Without one, that dial's own image is used. With neither, the column stays plain.
-- **Your own images.** There are no built-in dial pictures. Press **Choose image** and pick a PNG or JPG.
+- **Your own images.** There are no built-in dial pictures. Open a dial’s **Edit** panel, press **Choose image**, and pick a PNG or JPG.
   - Now Playing: **152×152**. A **32×32** picture stays sharp.
   - Big Picture: **800×480**.
   - Banner: **200×384**.
 - **Dim and sleep timers.** Dim the screen after a while, or turn it off. Touch a knob to bring it back. Each timer can be set to Never.
 - **Tray icon.** Closing the window leaves Beacn Lite running. Open it again from the tray, or quit from the tray menu.
-- **Start on login.** Tick **Start on login** in the window. Put the exe somewhere permanent first, because Windows remembers that path.
+- **Start on login.** Tick **Start on login** on the Settings tab. Put the exe somewhere permanent first, because Windows remembers that path.
 - **Configs persist** in `%APPDATA%\BeacnLite`. Your dials are saved in `config.json` there, which is normally `C:\Users\<you>\AppData\Roaming\BeacnLite\config.json`.
 
 ## Download and install

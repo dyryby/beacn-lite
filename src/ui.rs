@@ -8,11 +8,17 @@ use crate::engine::Engine;
 use crate::protocol::{ButtonId, ButtonState, DeviceModel, DialId, InputEvent};
 use crate::usb::{self, ConnectedDevice, UsbEvent, UsbHandle};
 use eframe::egui::{
-    self, Align, Color32, ComboBox, Frame, Layout, Margin, RichText, Rounding, ScrollArea, Slider,
-    Stroke, Vec2,
+    self, Align, Color32, ColorImage, ComboBox, FontId, Frame, Layout, Margin, RichText, Rounding,
+    ScrollArea, Sense, Slider, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Mixer,
+    Settings,
+}
 
 pub struct BeacnApp {
     engine: Engine,
@@ -22,7 +28,11 @@ pub struct BeacnApp {
     last_frame: Instant,
     dirty: bool,
     quit: bool,
+    tab: Tab,
+    editing: Option<usize>,
+    paste_path: bool,
     icon_drafts: HashMap<usize, String>,
+    textures: HashMap<String, TextureHandle>,
     now_line: String,
     last_now_playing: Instant,
     marquee_anchor: Instant,
@@ -40,8 +50,8 @@ struct WindowsTray {
 
 pub fn run(app: BeacnApp) -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1080.0, 760.0])
-        .with_min_inner_size([680.0, 560.0])
+        .with_inner_size([1120.0, 780.0])
+        .with_min_inner_size([760.0, 620.0])
         .with_title("Beacn Lite")
         .with_icon(app_icon());
     let options = eframe::NativeOptions {
@@ -68,7 +78,11 @@ impl BeacnApp {
             last_frame: Instant::now() - Duration::from_secs(10),
             dirty: true,
             quit: false,
+            tab: Tab::Mixer,
+            editing: None,
+            paste_path: false,
             icon_drafts: HashMap::new(),
+            textures: HashMap::new(),
             now_line: String::new(),
             last_now_playing: Instant::now() - Duration::from_secs(10),
             marquee_anchor: Instant::now(),
@@ -99,11 +113,39 @@ impl eframe::App for BeacnApp {
             }
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ScrollArea::vertical().show(ui, |ui| {
-                self.draw(ui);
+        egui::TopBottomPanel::top("header")
+            .frame(
+                Frame::none()
+                    .fill(HEADER)
+                    .inner_margin(Margin::symmetric(16.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                self.header(ui);
             });
-        });
+
+        egui::CentralPanel::default()
+            .frame(Frame::none().fill(BG).inner_margin(Margin::same(16.0)))
+            .show(ctx, |ui| {
+                self.notices(ui);
+                match self.tab {
+                    Tab::Mixer => {
+                        ScrollArea::vertical().show(ui, |ui| {
+                            self.mixer(ui);
+                            if self.demo {
+                                ui.add_space(12.0);
+                                self.simulator(ui);
+                            }
+                        });
+                    }
+                    Tab::Settings => {
+                        ScrollArea::vertical().show(ui, |ui| {
+                            self.settings(ui);
+                        });
+                    }
+                }
+            });
+
+        self.edit_window(ctx);
 
         let interval = if self.engine.device.is_some() {
             40
@@ -248,87 +290,51 @@ impl BeacnApp {
         self.dirty = false;
     }
 
-    fn draw(&mut self, ui: &mut egui::Ui) {
-        self.header(ui);
-        ui.add_space(8.0);
-        if let Some(note) = self.engine.config_note.clone() {
-            banner(ui, Color32::from_rgb(92, 72, 40), &note);
-        }
-        if let Some(err) = self.engine.audio_error.clone() {
-            banner(ui, Color32::from_rgb(92, 48, 42), &err);
-        }
-        if self.engine.device.is_none() {
-            if let Some(note) = self.engine.link_note.clone() {
-                banner(ui, Color32::from_rgb(72, 48, 42), &note);
-            }
-        }
-        self.dial_grid(ui);
-        ui.add_space(12.0);
-        self.settings(ui);
-        if self.demo {
-            ui.add_space(8.0);
-            self.simulator(ui);
-        }
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(format!("Config  {}", self.engine.config_path().display()))
-                .size(12.0)
-                .color(text_secondary()),
-        );
-    }
-
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Beacn Lite").size(26.0).strong());
-            ui.label(
-                RichText::new("per-app volume")
-                    .size(14.0)
-                    .color(text_secondary()),
-            );
+            ui.label(RichText::new("Beacn Lite").size(22.0).strong());
+            ui.add_space(8.0);
+            tab_button(ui, &mut self.tab, Tab::Mixer, "Mixer");
+            tab_button(ui, &mut self.tab, Tab::Settings, "Settings");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Quit").clicked() {
+                if ui
+                    .add(egui::Button::new("Quit").fill(Color32::from_rgb(36, 40, 50)))
+                    .clicked()
+                {
                     self.quit = true;
                 }
+                ui.add_space(8.0);
+                self.status_pill(ui);
             });
         });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let (dot, label) = if self.demo {
-                (
-                    Color32::from_rgb(208, 138, 58),
-                    "Demo mixer. Sliders and the simulator use fake apps, not the PC volume."
-                        .to_string(),
-                )
-            } else if let Some(device) = &self.engine.device {
-                (Color32::from_rgb(110, 168, 120), device_line(device))
-            } else {
-                (
-                    Color32::from_rgb(180, 96, 78),
-                    "No Mix plugged in. Assignments stay saved and apply when it reconnects."
-                        .to_string(),
-                )
-            };
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-            ui.painter().circle_filled(rect.center(), 5.0, dot);
-            ui.label(label);
-        });
-
+        ui.add_space(8.0);
+        if self.tab == Tab::Settings {
+            return;
+        }
         ui.horizontal(|ui| {
             let pages = self.engine.page_count();
             let page = self.engine.page;
             if ui
-                .add_enabled(page > 0, egui::Button::new("Page left"))
+                .add_enabled(page > 0, egui::Button::new("‹"))
+                .on_hover_text("Previous group of four dials")
                 .clicked()
             {
                 self.engine.set_page(page.saturating_sub(1));
+                self.editing = None;
                 self.dirty = true;
             }
-            ui.label(format!("Page {} of {}", page + 1, pages));
+            ui.label(
+                RichText::new(format!("Page {} of {}", page + 1, pages))
+                    .size(13.0)
+                    .color(text_secondary()),
+            );
             if ui
-                .add_enabled(page + 1 < pages, egui::Button::new("Page right"))
+                .add_enabled(page + 1 < pages, egui::Button::new("›"))
+                .on_hover_text("Next group of four dials")
                 .clicked()
             {
                 self.engine.set_page(page + 1);
+                self.editing = None;
                 self.dirty = true;
             }
             ui.add_space(12.0);
@@ -339,29 +345,112 @@ impl BeacnApp {
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut model, DeviceModel::Mix, "Beacn Mix");
                         ui.selectable_value(&mut model, DeviceModel::MixCreate, "Beacn Mix Create");
-                    });
+                    })
+                    .response
+                    .on_hover_text("Choose which saved profile to edit while the mixer is unplugged.");
                 if model != self.engine.model {
                     self.engine.set_model(model);
                     self.dirty = true;
                 }
             } else {
                 ui.label(
-                    RichText::new(self.engine.model.label()).color(Color32::from_rgb(208, 138, 58)),
+                    RichText::new(self.engine.model.label())
+                        .size(13.0)
+                        .color(ACCENT),
                 );
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Dial press mutes every app on that dial")
+                        .size(12.0)
+                        .color(text_muted()),
+                )
+                .on_hover_text(
+                    "Turning a muted dial up unmutes every app on it and sets them all to the same level.",
+                );
+            });
         });
     }
 
-    fn dial_grid(&mut self, ui: &mut egui::Ui) {
+    fn status_pill(&mut self, ui: &mut egui::Ui) {
+        let (fill, dot, label, hint) = if self.demo {
+            (
+                Color32::from_rgb(56, 42, 24),
+                ACCENT,
+                "Demo mixer".to_string(),
+                "Sliders and the simulator use fake apps, not the PC volume.".to_string(),
+            )
+        } else if let Some(device) = &self.engine.device {
+            (
+                Color32::from_rgb(24, 48, 36),
+                Color32::from_rgb(80, 190, 120),
+                format!("{} connected", device.model.label()),
+                device_line(device),
+            )
+        } else {
+            (
+                Color32::from_rgb(56, 32, 30),
+                Color32::from_rgb(214, 104, 88),
+                "No Mix plugged in".to_string(),
+                "Assignments stay saved and apply when it reconnects.".to_string(),
+            )
+        };
+        Frame::none()
+            .fill(fill)
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(10.0, 5.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 4.0, dot);
+                    ui.label(RichText::new(label).size(13.0));
+                });
+            })
+            .response
+            .on_hover_text(hint);
+    }
+
+    fn notices(&mut self, ui: &mut egui::Ui) {
+        if let Some(note) = self.engine.config_note.clone() {
+            banner(ui, Color32::from_rgb(72, 56, 28), &note);
+        }
+        if let Some(err) = self.engine.audio_error.clone() {
+            banner(ui, Color32::from_rgb(72, 36, 34), &err);
+        }
+        if self.engine.device.is_none() {
+            if self.demo {
+                banner(
+                    ui,
+                    Color32::from_rgb(48, 38, 24),
+                    "Demo mixer. Fake apps only. This is not the PC volume.",
+                );
+            } else {
+                let extra =
+                    self.engine.link_note.clone().unwrap_or_else(|| {
+                        "Plug the Mix in to send levels to the hardware.".into()
+                    });
+                banner(
+                    ui,
+                    Color32::from_rgb(64, 36, 34),
+                    &format!(
+                        "No Mix plugged in. Assignments stay saved and apply when it reconnects. {extra}"
+                    ),
+                );
+            }
+        }
+    }
+
+    fn mixer(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
-        let columns: usize = if width < 560.0 {
+        let columns: usize = if width < 620.0 {
             1
-        } else if width < 1180.0 {
+        } else if width < 980.0 {
             2
         } else {
             4
         };
-        let card_w = ((width - 12.0 * (columns as f32 - 1.0)) / columns as f32).max(180.0);
+        let gap = 12.0;
+        let card_w = ((width - gap * (columns as f32 - 1.0)) / columns as f32).max(180.0);
         let page = self.engine.page;
         let slots: Vec<_> = self.engine.slots().to_vec();
         let sessions = self.engine.sessions.clone();
@@ -372,7 +461,7 @@ impl BeacnApp {
 
         egui::Grid::new("dials")
             .num_columns(columns)
-            .spacing([12.0, 12.0])
+            .spacing([gap, gap])
             .min_col_width(card_w)
             .max_col_width(card_w)
             .show(ui, |ui| {
@@ -380,7 +469,8 @@ impl BeacnApp {
                     let index = start + offset;
                     ui.vertical(|ui| {
                         ui.set_width(card_w);
-                        self.dial_card(ui, index, offset, &slots[index], &sessions);
+                        ui.set_min_width(card_w);
+                        self.channel_strip(ui, index, offset, &slots[index], &sessions);
                     });
                     if (n + 1) % columns == 0 {
                         ui.end_row();
@@ -389,7 +479,7 @@ impl BeacnApp {
             });
     }
 
-    fn dial_card(
+    fn channel_strip(
         &mut self,
         ui: &mut egui::Ui,
         index: usize,
@@ -397,156 +487,279 @@ impl BeacnApp {
         slot: &crate::config::Slot,
         sessions: &[LiveSession],
     ) {
-        let accent = {
-            let [r, g, b] = config::parse_color(&slot.color);
-            Color32::from_rgb(r, g, b)
-        };
+        let accent = slot_color(slot);
         Frame::none()
-            .fill(CARD)
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::same(16.0))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 52, 64)))
+            .fill(STRIP)
+            .rounding(Rounding::same(14.0))
+            .inner_margin(Margin::same(12.0))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(40, 46, 58)))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 let bar = ui.available_width();
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar, 4.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, Rounding::same(2.0), accent);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar, 5.0), Sense::hover());
+                ui.painter().rect_filled(rect, Rounding::same(3.0), accent);
+
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Dial {}", offset + 1))
-                            .size(13.0)
-                            .color(text_secondary()),
-                    );
+                    let caption = if self.engine.page_count() > 1 {
+                        format!("DIAL {}  ·  SLOT {}", offset + 1, index + 1)
+                    } else {
+                        format!("DIAL {}", offset + 1)
+                    };
+                    ui.label(RichText::new(caption).size(11.0).color(text_muted()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if slot.muted {
-                            ui.label(
-                                RichText::new("MUTED")
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(255, 176, 160)),
-                            );
-                        }
-                        let mute_label = if slot.muted { "Unmute" } else { "Mute" };
-                        if ui.button(mute_label).clicked() {
-                            self.engine.set_muted(index, !slot.muted);
-                            self.dirty = true;
+                        if ui
+                            .small_button("Edit")
+                            .on_hover_text("Name, color, and screen image")
+                            .clicked()
+                        {
+                            self.editing = Some(index);
+                            self.paste_path = false;
                         }
                     });
                 });
-                ui.label(
-                    RichText::new(format!("{}%", slot.volume))
-                        .size(40.0)
-                        .strong()
-                        .color(text_primary()),
-                );
-                let mut volume = slot.volume as f32;
-                let slider = Slider::new(&mut volume, 0.0..=100.0)
-                    .show_value(false)
-                    .trailing_fill(true);
-                if ui.add(slider).changed() {
-                    self.engine.set_volume(index, volume.round() as u8);
+
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    self.draw_dial_icon(ui, slot, 64.0, accent);
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&slot.label).size(16.0).strong());
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let side = ((ui.available_width() - 118.0) / 2.0).max(0.0);
+                    ui.add_space(side);
+                    let mut volume = slot.volume;
+                    if vertical_fader(ui, &mut volume, accent, slot.muted) {
+                        self.engine.set_volume(index, volume);
+                        self.dirty = true;
+                    }
+                    ui.add_space(10.0);
+                    ui.allocate_ui(Vec2::new(64.0, 220.0), |ui| {
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            ui.add_space(86.0);
+                            let readout = if slot.muted {
+                                RichText::new("MUTE")
+                                    .size(18.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(255, 168, 154))
+                            } else {
+                                RichText::new(format!("{}%", slot.volume))
+                                    .size(22.0)
+                                    .strong()
+                            };
+                            ui.add(egui::Label::new(readout).wrap_mode(egui::TextWrapMode::Extend));
+                        });
+                    });
+                });
+
+                ui.add_space(8.0);
+                let mute_fill = if slot.muted {
+                    Color32::from_rgb(122, 48, 44)
+                } else {
+                    Color32::from_rgb(36, 42, 54)
+                };
+                let mute_label = if slot.muted { "Unmute" } else { "Mute" };
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 28.0],
+                        egui::Button::new(mute_label).fill(mute_fill),
+                    )
+                    .on_hover_text("Mute every app on this dial. A knob press does the same.")
+                    .clicked()
+                {
+                    self.engine.set_muted(index, !slot.muted);
                     self.dirty = true;
                 }
-                ui.label(RichText::new("Name").size(12.0).color(text_secondary()));
-                let mut label = slot.label.clone();
-                if ui.text_edit_singleline(&mut label).changed() {
-                    self.engine.set_label(index, label);
-                    self.dirty = true;
-                }
-                ui.label(RichText::new("Apps").size(12.0).color(text_secondary()));
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Assigned").size(11.0).color(text_muted()));
                 if slot.targets.is_empty() {
                     ui.label(
-                        RichText::new("No apps on this dial yet.")
-                            .size(11.0)
+                        RichText::new("Nothing assigned yet")
+                            .size(12.0)
                             .color(text_secondary()),
                     );
                 }
                 let targets = slot.targets.clone();
-                for target in &targets {
-                    ui.horizontal(|ui| {
-                        ui.label(target.menu_label());
-                        if ui.button("Remove").clicked() {
-                            self.engine.remove_target(index, &target.key());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for target in &targets {
+                        if self.target_chip(ui, index, target, sessions) {
                             self.dirty = true;
                         }
-                    });
-                    if let SlotTarget::Application { .. } = target {
-                        let live = sessions
-                            .iter()
-                            .any(|session| crate::audio::targets_match(&session.target, target));
-                        if !live {
-                            ui.label(
-                                RichText::new("Applies when this app plays audio.")
-                                    .size(11.0)
-                                    .color(text_secondary()),
-                            );
-                        }
                     }
-                }
+                });
+
                 let options = addable_targets(sessions, &targets);
                 ComboBox::from_id_salt(("add-target", index))
                     .width(ui.available_width())
                     .selected_text("Add app or device")
                     .show_ui(ui, |ui| {
-                        for option in &options {
-                            if ui.selectable_label(false, option.menu_label()).clicked() {
-                                self.engine.add_target(index, option.clone());
-                                self.dirty = true;
-                            }
+                        if options.is_empty() {
+                            ui.label(
+                                RichText::new("Play audio in an app to list it here.")
+                                    .size(12.0)
+                                    .color(text_secondary()),
+                            );
                         }
-                    });
-                ui.label(
-                    RichText::new(
+                        for option in &options {
+                            ui.horizontal(|ui| {
+                                self.draw_target_icon(ui, option, 16.0);
+                                if ui.selectable_label(false, chip_label(option)).clicked() {
+                                    self.engine.add_target(index, option.clone());
+                                    self.dirty = true;
+                                }
+                            });
+                        }
+                    })
+                    .response
+                    .on_hover_text(
                         "One level for every app on this dial. Apps you add later jump to it.",
-                    )
-                    .size(12.0)
-                    .color(text_secondary()),
-                );
+                    );
+
                 if self.engine.duplicate_target(index) {
                     ui.label(
-                        RichText::new("Another dial uses one of these apps.")
+                        RichText::new("Also assigned on another dial")
                             .size(11.0)
                             .color(Color32::from_rgb(208, 160, 90)),
-                    );
+                    )
+                    .on_hover_text("Another dial uses one of these apps.");
                 }
-                ui.label(RichText::new("Screen icon").size(11.0));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Choose image...").clicked() {
-                        let start = icon_picker_start(&self.engine.config.settings.last_icon_dir);
-                        if let Some(path) = pick_image_file(&start) {
-                            if let Some(folder) = path.parent() {
-                                if folder != config::config_dir().join("icons") {
-                                    self.engine.set_last_icon_dir(folder);
-                                }
-                            }
-                            self.engine.import_icon(index, &path.display().to_string());
-                            self.icon_drafts.remove(&index);
-                            self.dirty = true;
-                        }
-                    }
-                    if slot.icon.starts_with(crate::icons::FILE_PREFIX)
-                        && ui.button("Clear").clicked()
+            });
+    }
+
+    fn target_chip(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        target: &SlotTarget,
+        sessions: &[LiveSession],
+    ) -> bool {
+        let live = match target {
+            SlotTarget::Application { .. } => sessions
+                .iter()
+                .any(|session| crate::audio::targets_match(&session.target, target)),
+            _ => true,
+        };
+        let mut removed = false;
+        let fill = if live {
+            Color32::from_rgb(32, 38, 50)
+        } else {
+            Color32::from_rgb(28, 30, 38)
+        };
+        Frame::none()
+            .fill(fill)
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::symmetric(6.0, 4.0))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 68)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    self.draw_target_icon(ui, target, 16.0);
+                    let name = chip_label(target);
+                    let text = if live {
+                        RichText::new(name).size(12.0)
+                    } else {
+                        RichText::new(name).size(12.0).color(text_secondary())
+                    };
+                    ui.label(text);
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Remove from this dial")
+                        .clicked()
                     {
-                        self.engine.set_icon(index, crate::icons::NONE.to_string());
-                        self.icon_drafts.remove(&index);
+                        self.engine.remove_target(index, &target.key());
+                        removed = true;
+                    }
+                });
+            })
+            .response
+            .on_hover_text(chip_hint(target, live));
+        removed
+    }
+
+    fn edit_window(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.editing else {
+            return;
+        };
+        let Some(slot) = self.engine.slots().get(index).cloned() else {
+            self.editing = None;
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(format!("Edit {}", slot.label))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .default_width(340.0)
+            .default_pos(egui::pos2(420.0, 96.0))
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Name").size(12.0).color(text_muted()));
+                let mut label = slot.label.clone();
+                if ui.text_edit_singleline(&mut label).changed() {
+                    self.engine.set_label(index, label);
+                    self.dirty = true;
+                }
+
+                ui.add_space(8.0);
+                ui.label(RichText::new("Color").size(12.0).color(text_muted()));
+                ui.horizontal(|ui| {
+                    let mut rgb = config::parse_color(&slot.color);
+                    if ui.color_edit_button_srgb(&mut rgb).changed() {
+                        self.engine.set_color(
+                            index,
+                            format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]),
+                        );
                         self.dirty = true;
                     }
-                    ui.label(size_caption(
-                        &config::ScreenLayout::NowPlaying.recommended_size(),
-                    ));
+                    ui.label(
+                        RichText::new("Used on this strip and on the Mix screen.")
+                            .size(12.0)
+                            .color(text_secondary()),
+                    );
                 });
-                if slot.icon.starts_with(crate::icons::FILE_PREFIX) {
-                    let stored_path = slot
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Screen icon").size(12.0).color(text_muted()));
+                ui.horizontal(|ui| {
+                    self.draw_dial_icon(ui, &slot, 72.0, slot_color(&slot));
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("152×152, or 32×32 pixel art")
+                                .size(12.0)
+                                .color(text_secondary()),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Choose image…").clicked() {
+                                self.pick_dial_icon(index);
+                            }
+                            if slot.icon.starts_with(crate::icons::FILE_PREFIX)
+                                && ui.button("Clear").clicked()
+                            {
+                                self.engine.set_icon(index, crate::icons::NONE.to_string());
+                                self.icon_drafts.remove(&index);
+                                self.textures.remove(&slot.icon);
+                                self.dirty = true;
+                            }
+                        });
+                    });
+                });
+
+                ui.checkbox(&mut self.paste_path, "Paste a path instead")
+                    .on_hover_text("Quotes around the path are fine.");
+                if self.paste_path {
+                    let stored = slot
                         .icon
                         .strip_prefix(crate::icons::FILE_PREFIX)
                         .unwrap_or("")
                         .to_string();
-                    let mut path = self.icon_drafts.get(&index).cloned().unwrap_or(stored_path);
-                    ui.label(
-                        RichText::new("Or paste a path. Quotes around it are fine.")
-                            .size(11.0)
-                            .color(text_secondary()),
+                    let mut path = self.icon_drafts.get(&index).cloned().unwrap_or(stored);
+                    let edited = ui.add(
+                        egui::TextEdit::singleline(&mut path)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Paste a PNG or JPG path"),
                     );
-                    let edited = ui.text_edit_singleline(&mut path);
                     if edited.changed() {
                         self.icon_drafts.insert(index, path.clone());
                     }
@@ -557,45 +770,32 @@ impl BeacnApp {
                         self.icon_drafts.remove(&index);
                         self.dirty = true;
                     }
-                } else {
+                } else if !slot.icon.starts_with(crate::icons::FILE_PREFIX) {
                     ui.label(
                         RichText::new("No image yet. Pick a PNG or JPG.")
-                            .size(13.0)
+                            .size(12.0)
+                            .color(text_secondary()),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Custom image copied into the Beacn Lite icons folder.")
+                            .size(12.0)
                             .color(text_secondary()),
                     );
                 }
+
                 if self.engine.config.settings.screen_layout == config::ScreenLayout::Banner {
-                    ui.label(RichText::new("Banner").size(12.0).color(text_secondary()));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Choose image...").clicked() {
-                            let start =
-                                icon_picker_start(&self.engine.config.settings.last_icon_dir);
-                            if let Some(path) = pick_image_file(&start) {
-                                if let Some(folder) = path.parent() {
-                                    if folder != config::config_dir().join("icons") {
-                                        self.engine.set_last_icon_dir(folder);
-                                    }
-                                }
-                                match crate::icons::import_cover(
-                                    &path.display().to_string(),
-                                    display::BANNER_WIDTH,
-                                    display::BANNER_HEIGHT,
-                                    "banners",
-                                ) {
-                                    Ok(stored) => {
-                                        self.engine.set_banner(index, stored.display().to_string());
-                                        self.engine.icon_notes.remove(&index);
-                                        self.dirty = true;
-                                    }
-                                    Err(err) => {
-                                        self.engine.icon_notes.insert(index, (true, err));
-                                    }
-                                }
-                            }
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Banner").size(12.0).color(text_muted()));
+                    ui.horizontal(|ui| {
+                        if ui.button("Choose banner…").clicked() {
+                            self.pick_banner(index);
                         }
-                        ui.label(size_caption(
-                            &config::ScreenLayout::Banner.recommended_size(),
-                        ));
+                        ui.label(
+                            RichText::new(config::ScreenLayout::Banner.recommended_size())
+                                .size(12.0)
+                                .color(text_secondary()),
+                        );
                     });
                     if slot.banner.is_empty() {
                         let note = if slot.icon.starts_with(crate::icons::FILE_PREFIX) {
@@ -603,9 +803,16 @@ impl BeacnApp {
                         } else {
                             "No banner yet. The column stays plain until you pick one."
                         };
-                        ui.label(RichText::new(note).size(13.0).color(text_secondary()));
+                        ui.label(RichText::new(note).size(12.0).color(text_secondary()));
+                    } else {
+                        ui.label(
+                            RichText::new("Banner image saved.")
+                                .size(12.0)
+                                .color(text_secondary()),
+                        );
                     }
                 }
+
                 if let Some((is_error, text)) = self.engine.icon_notes.get(&index) {
                     let color = if *is_error {
                         Color32::from_rgb(212, 120, 104)
@@ -614,134 +821,196 @@ impl BeacnApp {
                     };
                     ui.label(RichText::new(text).size(12.0).color(color));
                 }
-                let mut rgb = config::parse_color(&slot.color);
-                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                    self.engine.set_color(
-                        index,
-                        format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]),
-                    );
+            });
+        if !open {
+            self.editing = None;
+            self.paste_path = false;
+        }
+    }
+
+    fn pick_dial_icon(&mut self, index: usize) {
+        let start = icon_picker_start(&self.engine.config.settings.last_icon_dir);
+        if let Some(path) = pick_image_file(&start, "Choose a dial icon") {
+            if let Some(folder) = path.parent() {
+                if folder != config::config_dir().join("icons") {
+                    self.engine.set_last_icon_dir(folder);
+                }
+            }
+            self.engine.import_icon(index, &path.display().to_string());
+            self.icon_drafts.remove(&index);
+            self.dirty = true;
+        }
+    }
+
+    fn pick_banner(&mut self, index: usize) {
+        let start = icon_picker_start(&self.engine.config.settings.last_icon_dir);
+        if let Some(path) = pick_image_file(&start, "Choose a banner image") {
+            if let Some(folder) = path.parent() {
+                if folder != config::config_dir().join("icons") {
+                    self.engine.set_last_icon_dir(folder);
+                }
+            }
+            match crate::icons::import_cover(
+                &path.display().to_string(),
+                display::BANNER_WIDTH,
+                display::BANNER_HEIGHT,
+                "banners",
+            ) {
+                Ok(stored) => {
+                    self.engine.set_banner(index, stored.display().to_string());
+                    self.engine.icon_notes.remove(&index);
                     self.dirty = true;
                 }
-            });
+                Err(err) => {
+                    self.engine.icon_notes.insert(index, (true, err));
+                }
+            }
+        }
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
-        Frame::none()
-            .fill(CARD)
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::same(14.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Mixer").strong());
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Add slot").clicked() {
-                        self.engine.add_slot();
-                        self.dirty = true;
-                    }
-                    if ui.button("Remove last slot").clicked() {
-                        self.engine.remove_last_slot();
-                        self.dirty = true;
-                    }
-                    if ui.button("Refresh audio").clicked() {
-                        self.last_sync = Instant::now() - Duration::from_secs(10);
-                        self.engine.sync_sessions();
-                    }
-                    if ui.button("Open config folder").clicked() {
-                        open_folder(self.engine.config_path());
-                    }
-                });
-                ui.add_space(8.0);
-                let mut step = self.engine.config.settings.volume_step_percent;
+        ui.label(RichText::new("Settings").size(20.0).strong());
+        ui.label(
+            RichText::new("Device, screen, and startup. Mixer levels stay on the Mixer tab.")
+                .size(13.0)
+                .color(text_secondary()),
+        );
+        ui.add_space(12.0);
+
+        settings_card(ui, "Device", |ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add(Slider::new(&mut step, 1..=10).text("percent per detent"))
-                    .changed()
+                    .button("Add slot")
+                    .on_hover_text("Adds another dial assignment. Extra slots live on later pages.")
+                    .clicked()
                 {
-                    self.engine.set_step(step);
+                    self.engine.add_slot();
                     self.dirty = true;
                 }
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Screen")
-                        .size(16.0)
-                        .strong()
-                        .color(text_primary()),
-                );
-                let layout = self.engine.config.settings.screen_layout;
-                let mut picked = layout;
+                if ui
+                    .button("Remove last slot")
+                    .on_hover_text(
+                        "Removes the last slot on this profile. At least one slot stays.",
+                    )
+                    .clicked()
+                {
+                    self.engine.remove_last_slot();
+                    self.dirty = true;
+                }
+                if ui
+                    .button("Refresh audio")
+                    .on_hover_text("Reload the list of apps and playback devices.")
+                    .clicked()
+                {
+                    self.last_sync = Instant::now() - Duration::from_secs(10);
+                    self.engine.sync_sessions();
+                }
+                if ui
+                    .button("Open config folder")
+                    .on_hover_text(self.engine.config_path().display().to_string())
+                    .clicked()
+                {
+                    open_folder(self.engine.config_path());
+                }
+            });
+            ui.add_space(8.0);
+            let mut step = self.engine.config.settings.volume_step_percent;
+            if ui
+                .add(Slider::new(&mut step, 1..=10).text("percent per detent"))
+                .on_hover_text("How far one knob click moves the volume.")
+                .changed()
+            {
+                self.engine.set_step(step);
+                self.dirty = true;
+            }
+        });
+
+        ui.add_space(12.0);
+        settings_card(ui, "Screen", |ui| {
+            let layout = self.engine.config.settings.screen_layout;
+            let mut picked = layout;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Layout");
+                ComboBox::from_id_salt("screen-layout")
+                    .selected_text(layout.label())
+                    .show_ui(ui, |ui| {
+                        for choice in [
+                            config::ScreenLayout::NowPlaying,
+                            config::ScreenLayout::BigPicture,
+                            config::ScreenLayout::Banner,
+                        ] {
+                            ui.selectable_value(&mut picked, choice, choice.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(layout_hint(picked));
+            });
+            ui.label(
+                RichText::new(picked.recommended_size())
+                    .size(12.0)
+                    .color(text_secondary()),
+            );
+            if picked != layout {
+                self.engine.set_screen_layout(picked);
+                self.last_now_playing = Instant::now() - Duration::from_secs(10);
+                self.marquee_anchor = Instant::now();
+                self.marquee_offset = 0;
+                self.dirty = true;
+            }
+            ui.label(
+                RichText::new(layout_hint(picked))
+                    .size(12.0)
+                    .color(text_secondary()),
+            );
+            if picked == config::ScreenLayout::BigPicture {
                 ui.horizontal_wrapped(|ui| {
-                    ComboBox::from_id_salt("screen-layout")
-                        .selected_text(layout.label())
-                        .show_ui(ui, |ui| {
-                            for choice in [
-                                config::ScreenLayout::NowPlaying,
-                                config::ScreenLayout::BigPicture,
-                                config::ScreenLayout::Banner,
-                            ] {
-                                ui.selectable_value(&mut picked, choice, choice.label());
+                    if ui.button("Choose background…").clicked() {
+                        let start = icon_picker_start(&self.engine.config.settings.last_icon_dir);
+                        if let Some(path) = pick_image_file(&start, "Choose a background") {
+                            if let Some(folder) = path.parent() {
+                                self.engine.set_last_icon_dir(folder);
                             }
-                        });
-                    ui.label(size_caption(&picked.recommended_size()));
-                });
-                if picked != layout {
-                    self.engine.set_screen_layout(picked);
-                    self.last_now_playing = Instant::now() - Duration::from_secs(10);
-                    self.marquee_anchor = Instant::now();
-                    self.marquee_offset = 0;
-                    self.dirty = true;
-                }
-                ui.label(
-                    RichText::new(layout_hint(picked))
-                        .size(13.0)
-                        .color(text_secondary()),
-                );
-                if picked == config::ScreenLayout::BigPicture {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Choose image...").clicked() {
-                            let start =
-                                icon_picker_start(&self.engine.config.settings.last_icon_dir);
-                            if let Some(path) = pick_image_file(&start) {
-                                if let Some(folder) = path.parent() {
-                                    self.engine.set_last_icon_dir(folder);
+                            match crate::icons::import_cover(
+                                &path.display().to_string(),
+                                800,
+                                480,
+                                "backgrounds",
+                            ) {
+                                Ok(stored) => {
+                                    self.engine
+                                        .set_big_picture_path(stored.display().to_string());
+                                    self.dirty = true;
                                 }
-                                match crate::icons::import_cover(
-                                    &path.display().to_string(),
-                                    800,
-                                    480,
-                                    "backgrounds",
-                                ) {
-                                    Ok(stored) => {
-                                        self.engine
-                                            .set_big_picture_path(stored.display().to_string());
-                                        self.dirty = true;
-                                    }
-                                    Err(err) => {
-                                        self.engine.config_note = Some(err);
-                                    }
+                                Err(err) => {
+                                    self.engine.config_note = Some(err);
                                 }
                             }
                         }
-                        ui.label(size_caption("Recommended 800×480"));
-                    });
-                    if self.engine.config.settings.big_picture_path.is_empty() {
-                        ui.label(
-                            RichText::new("No background yet. The dials still show on a dark screen.")
-                                .size(13.0)
-                                .color(text_secondary()),
-                        );
                     }
+                    ui.label(
+                        RichText::new("Recommended 800×480")
+                            .size(12.0)
+                            .color(text_secondary()),
+                    );
+                });
+                if self.engine.config.settings.big_picture_path.is_empty() {
+                    ui.label(
+                        RichText::new("No background yet. The dials still show on a dark screen.")
+                            .size(12.0)
+                            .color(text_secondary()),
+                    );
                 }
-                let mut display = self.engine.config.settings.display_brightness;
-                if ui
-                    .add(Slider::new(&mut display, 1..=100).text("screen brightness"))
-                    .changed()
-                {
-                    self.engine.set_display_brightness(display);
-                    self.dirty = true;
-                }
-                ui.label(
-                    RichText::new("Dim screen after")
-                        .size(14.0)
-                        .color(text_primary()),
-                );
+            }
+            let mut display = self.engine.config.settings.display_brightness;
+            if ui
+                .add(Slider::new(&mut display, 1..=100).text("screen brightness"))
+                .changed()
+            {
+                self.engine.set_display_brightness(display);
+                self.dirty = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Dim screen after");
                 if let Some(secs) = timeout_choice(
                     ui,
                     "dim-after",
@@ -751,11 +1020,13 @@ impl BeacnApp {
                     self.engine.set_dim_after(secs);
                     self.dirty = true;
                 }
-                ui.label(
-                    RichText::new("Turn screen off after")
-                        .size(14.0)
-                        .color(text_primary()),
-                );
+            })
+            .response
+            .on_hover_text(
+                "Lowers the backlight after you stop using the knobs. Never skips dimming.",
+            );
+            ui.horizontal(|ui| {
+                ui.label("Turn screen off after");
                 if let Some(secs) = timeout_choice(
                     ui,
                     "screen-off",
@@ -765,60 +1036,62 @@ impl BeacnApp {
                     self.engine.set_screen_off_after(secs);
                     self.dirty = true;
                 }
-                ui.label(
-                    RichText::new(
-                        "Dim lowers the backlight after you stop using the knobs. Off blanks the screen later. Never skips that step. Touch a knob to bring the brightness back.",
-                    )
-                    .size(13.0)
-                    .color(text_secondary()),
-                );
-                let mut login = self.engine.config.settings.start_on_login;
-                if ui.checkbox(&mut login, "Start on login").changed() {
-                    match crate::autostart::set_enabled(login) {
-                        Ok(()) => self.engine.set_start_on_login(login),
-                        Err(err) => {
-                            self.engine.config_note = Some(format!("Start on login: {err}"));
-                        }
+            })
+            .response
+            .on_hover_text("Blanks the screen later. Touch a knob to bring the brightness back.");
+        });
+
+        ui.add_space(12.0);
+        settings_card(ui, "Behavior", |ui| {
+            let mut login = self.engine.config.settings.start_on_login;
+            if ui
+                .checkbox(&mut login, "Start on login")
+                .on_hover_text(
+                    "Put the exe somewhere permanent first, because Windows remembers that path.",
+                )
+                .changed()
+            {
+                match crate::autostart::set_enabled(login) {
+                    Ok(()) => self.engine.set_start_on_login(login),
+                    Err(err) => {
+                        self.engine.config_note = Some(format!("Start on login: {err}"));
                     }
                 }
-                ui.label(
-                    RichText::new(
-                        "A dial press mutes every app on that dial. Turning it up unmutes them and sets them all to the same level. Mix Create page buttons move between groups of four slots.",
-                    )
+            }
+            ui.label(
+                RichText::new("Mix Create page buttons move between groups of four slots.")
                     .size(12.0)
                     .color(text_secondary()),
-                );
-            });
+            );
+        });
     }
 
     fn simulator(&mut self, ui: &mut egui::Ui) {
         Frame::none()
-            .fill(Color32::from_rgb(36, 32, 28))
+            .fill(Color32::from_rgb(28, 26, 22))
             .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::same(14.0))
+            .inner_margin(Margin::same(12.0))
             .show(ui, |ui| {
                 ui.label(RichText::new("Hardware simulator").strong());
                 ui.label(
-                    RichText::new(
-                        "These buttons stand in for the real dials. Quit and run without --demo on the machine that has the mixer.",
-                    )
-                    .size(12.0)
-                    .color(text_secondary()),
-                );
+                    RichText::new("Stand-in knobs for this demo window.")
+                        .size(12.0)
+                        .color(text_secondary()),
+                )
+                .on_hover_text("Quit and run without --demo on the machine that has the mixer.");
                 ui.horizontal_wrapped(|ui| {
                     for dial in DialId::ALL {
                         ui.group(|ui| {
                             ui.label(dial.to_string());
                             ui.horizontal(|ui| {
                                 if ui.button("−").clicked() {
-                                    self.engine.handle_inputs(&[InputEvent::Dial {
-                                        dial,
-                                        delta: -1,
-                                    }]);
+                                    self.engine
+                                        .handle_inputs(&[InputEvent::Dial { dial, delta: -1 }]);
                                     self.dirty = true;
                                 }
                                 if ui.button("+").clicked() {
-                                    self.engine.handle_inputs(&[InputEvent::Dial { dial, delta: 1 }]);
+                                    self.engine
+                                        .handle_inputs(&[InputEvent::Dial { dial, delta: 1 }]);
                                     self.dirty = true;
                                 }
                                 if ui.button("Press").clicked() {
@@ -852,6 +1125,95 @@ impl BeacnApp {
                     }
                 });
             });
+    }
+
+    fn draw_dial_icon(
+        &mut self,
+        ui: &mut egui::Ui,
+        slot: &crate::config::Slot,
+        size: f32,
+        accent: Color32,
+    ) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, Rounding::same(12.0), Color32::from_rgb(12, 14, 18));
+        if let Some(texture) = self.dial_texture(ui.ctx(), &slot.icon) {
+            ui.painter().image(
+                texture.id(),
+                rect.shrink(4.0),
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                slot.label.chars().next().unwrap_or('D').to_string(),
+                FontId::proportional(size * 0.38),
+                accent,
+            );
+        }
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(12.0),
+            Stroke::new(1.0_f32, accent.linear_multiply(0.7)),
+        );
+    }
+
+    fn draw_target_icon(&mut self, ui: &mut egui::Ui, target: &SlotTarget, size: f32) {
+        let sprite = crate::app_icons::sprite_for(target);
+        let key = format!("app:{}", target.key());
+        let texture = self.texture_from_rgba(
+            ui.ctx(),
+            &key,
+            &sprite.rgba,
+            sprite.width,
+            sprite.height,
+            true,
+        );
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        ui.painter().image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    fn dial_texture(&mut self, ctx: &egui::Context, icon: &str) -> Option<TextureHandle> {
+        let sprite = crate::icons::sprite_for(icon)?;
+        let nearest = sprite.width <= 32 && sprite.height <= 32;
+        Some(self.texture_from_rgba(
+            ctx,
+            icon,
+            &sprite.rgba,
+            sprite.width,
+            sprite.height,
+            nearest,
+        ))
+    }
+
+    fn texture_from_rgba(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        nearest: bool,
+    ) -> TextureHandle {
+        if let Some(existing) = self.textures.get(key) {
+            return existing.clone();
+        }
+        let image = ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba);
+        let options = if nearest {
+            TextureOptions::NEAREST
+        } else {
+            TextureOptions::LINEAR
+        };
+        let handle = ctx.load_texture(key, image, options);
+        self.textures.insert(key.to_string(), handle.clone());
+        handle
     }
 
     #[cfg(windows)]
@@ -909,9 +1271,108 @@ impl WindowsTray {
     }
 }
 
+fn tab_button(ui: &mut egui::Ui, current: &mut Tab, tab: Tab, label: &str) {
+    let selected = *current == tab;
+    let fill = if selected {
+        Color32::from_rgb(48, 56, 72)
+    } else {
+        Color32::from_rgb(24, 28, 36)
+    };
+    if ui
+        .add(
+            egui::Button::new(label)
+                .fill(fill)
+                .min_size(Vec2::new(78.0, 28.0)),
+        )
+        .clicked()
+    {
+        *current = tab;
+    }
+}
+
+fn vertical_fader(ui: &mut egui::Ui, volume: &mut u8, accent: Color32, muted: bool) -> bool {
+    let size = Vec2::new(34.0, 220.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let mut changed = false;
+    if response.dragged() || response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let t = 1.0 - ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            let next = (t * 100.0).round() as u8;
+            if next != *volume {
+                *volume = next;
+                changed = true;
+            }
+        }
+    }
+    if response.hovered() {
+        let scroll = ui.input(|input| input.raw_scroll_delta.y);
+        if scroll.abs() > 0.0 {
+            let delta = if scroll > 0.0 { 1i16 } else { -1 };
+            let next = (*volume as i16 + delta).clamp(0, 100) as u8;
+            if next != *volume {
+                *volume = next;
+                changed = true;
+            }
+        }
+    }
+
+    let track = rect.shrink2(Vec2::new(10.0, 4.0));
+    ui.painter()
+        .rect_filled(track, Rounding::same(6.0), Color32::from_rgb(10, 12, 16));
+    let fill_h = track.height() * (*volume as f32 / 100.0);
+    let fill = egui::Rect::from_min_max(
+        egui::pos2(track.left(), track.bottom() - fill_h),
+        track.right_bottom(),
+    );
+    let fill_color = if muted {
+        Color32::from_rgb(120, 64, 60)
+    } else {
+        accent
+    };
+    ui.painter()
+        .rect_filled(fill, Rounding::same(6.0), fill_color);
+
+    let handle_y = track.bottom() - fill_h;
+    let handle =
+        egui::Rect::from_center_size(egui::pos2(rect.center().x, handle_y), Vec2::new(26.0, 12.0));
+    ui.painter().rect_filled(
+        handle,
+        Rounding::same(3.0),
+        Color32::from_rgb(236, 238, 242),
+    );
+    ui.painter().rect_stroke(
+        handle,
+        Rounding::same(3.0),
+        Stroke::new(1.0_f32, Color32::from_rgb(20, 22, 28)),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    changed
+}
+
+fn settings_card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width();
+    Frame::none()
+        .fill(STRIP)
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::same(14.0))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(40, 46, 58)))
+        .show(ui, |ui| {
+            ui.set_min_width((width - 28.0).max(240.0));
+            ui.label(RichText::new(title).size(16.0).strong());
+            ui.add_space(8.0);
+            add(ui);
+        });
+}
+
 fn app_icon() -> egui::viewport::IconData {
     let (width, height, rgba) = rasterize_app_icon(256);
-    egui::viewport::IconData { rgba, width, height }
+    egui::viewport::IconData {
+        rgba,
+        width,
+        height,
+    }
 }
 
 /// Square RGBA icon from `assets/beacn-lite-icon.png`.
@@ -984,10 +1445,6 @@ fn load_background(path: &str) -> Option<image::RgbImage> {
     image::open(path)
         .ok()
         .map(|image| display::cover_crop(&image, 800, 480))
-}
-
-fn size_caption(size: &str) -> RichText {
-    RichText::new(size).size(13.0).color(text_secondary())
 }
 
 fn layout_hint(layout: config::ScreenLayout) -> &'static str {
@@ -1076,11 +1533,11 @@ fn pictures_dir() -> std::path::PathBuf {
     std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
 }
 
-fn pick_image_file(start: &std::path::Path) -> Option<std::path::PathBuf> {
+fn pick_image_file(start: &std::path::Path, title: &str) -> Option<std::path::PathBuf> {
     // One filter lists PNG and JPEG together. A PNG-only filter hides .jpg
     // files in the Windows dialog, which is what made them look missing.
     rfd::FileDialog::new()
-        .set_title("Choose a dial icon")
+        .set_title(title)
         .set_directory(start)
         .add_filter(
             "PNG and JPEG",
@@ -1116,6 +1573,50 @@ fn addable_targets(sessions: &[LiveSession], existing: &[SlotTarget]) -> Vec<Slo
     options
 }
 
+fn chip_label(target: &SlotTarget) -> String {
+    match target {
+        SlotTarget::Unassigned => "Unassigned".into(),
+        SlotTarget::Master => "System master".into(),
+        SlotTarget::Device { name, id } => {
+            if name.is_empty() {
+                format!("Device {id}")
+            } else {
+                name.clone()
+            }
+        }
+        SlotTarget::Application { name, exe } => {
+            if name.is_empty() || name.eq_ignore_ascii_case(exe) {
+                exe.trim_end_matches(".exe")
+                    .trim_end_matches(".EXE")
+                    .to_string()
+            } else {
+                name.clone()
+            }
+        }
+    }
+}
+
+fn chip_hint(target: &SlotTarget, live: bool) -> String {
+    match target {
+        SlotTarget::Application { exe, .. } if !live => {
+            format!("{exe}. Applies when this app plays audio.")
+        }
+        SlotTarget::Application { exe, name } => {
+            if name.is_empty() {
+                exe.clone()
+            } else {
+                format!("{name} ({exe})")
+            }
+        }
+        other => other.menu_label(),
+    }
+}
+
+fn slot_color(slot: &crate::config::Slot) -> Color32 {
+    let [r, g, b] = config::parse_color(&slot.color);
+    Color32::from_rgb(r, g, b)
+}
+
 fn banner(ui: &mut egui::Ui, fill: Color32, text: &str) {
     Frame::none()
         .fill(fill)
@@ -1136,14 +1637,17 @@ fn open_folder(file: &std::path::Path) {
     let _ = command.arg(dir).spawn();
 }
 
-const CARD: Color32 = Color32::from_rgb(28, 32, 40);
-
-fn text_primary() -> Color32 {
-    Color32::from_rgb(244, 246, 250)
-}
+const BG: Color32 = Color32::from_rgb(11, 13, 17);
+const HEADER: Color32 = Color32::from_rgb(16, 18, 24);
+const STRIP: Color32 = Color32::from_rgb(22, 26, 34);
+const ACCENT: Color32 = Color32::from_rgb(208, 138, 58);
 
 fn text_secondary() -> Color32 {
-    Color32::from_rgb(198, 206, 218)
+    Color32::from_rgb(176, 184, 198)
+}
+
+fn text_muted() -> Color32 {
+    Color32::from_rgb(132, 140, 154)
 }
 
 #[cfg(test)]
@@ -1161,18 +1665,18 @@ mod tests {
 
 fn apply_style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
     style.visuals.dark_mode = true;
-    style.visuals.window_fill = Color32::from_rgb(14, 16, 20);
-    style.visuals.panel_fill = Color32::from_rgb(14, 16, 20);
-    style.visuals.faint_bg_color = CARD;
-    style.visuals.extreme_bg_color = Color32::from_rgb(12, 14, 18);
-    style.visuals.code_bg_color = Color32::from_rgb(12, 14, 18);
-    style.visuals.override_text_color = Some(text_primary());
-    let text = Stroke::new(1.0_f32, text_primary());
+    style.visuals.window_fill = BG;
+    style.visuals.panel_fill = BG;
+    style.visuals.faint_bg_color = STRIP;
+    style.visuals.extreme_bg_color = Color32::from_rgb(10, 12, 16);
+    style.visuals.code_bg_color = Color32::from_rgb(10, 12, 16);
+    style.visuals.override_text_color = Some(Color32::from_rgb(244, 246, 250));
+    let text = Stroke::new(1.0_f32, Color32::from_rgb(244, 246, 250));
     style.visuals.widgets.noninteractive.fg_stroke = text;
-    style.visuals.widgets.noninteractive.bg_fill = CARD;
+    style.visuals.widgets.noninteractive.bg_fill = STRIP;
     style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 42, 54);
     style.visuals.widgets.inactive.fg_stroke = text;
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 56, 72);
@@ -1183,5 +1687,8 @@ fn apply_style(ctx: &egui::Context) {
     style.visuals.widgets.open.fg_stroke = text;
     style.visuals.selection.bg_fill = Color32::from_rgb(56, 84, 122);
     style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(120, 164, 214));
+    style.visuals.slider_trailing_fill = true;
+    style.visuals.window_rounding = Rounding::same(10.0);
+    style.spacing.slider_width = 220.0;
     ctx.set_style(style);
 }
