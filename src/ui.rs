@@ -132,8 +132,9 @@ impl eframe::App for BeacnApp {
                 self.notices(ui);
                 match self.tab {
                     Tab::Mixer => {
+                        let viewport_h = ui.clip_rect().intersect(ui.max_rect()).height();
                         ScrollArea::vertical().show(ui, |ui| {
-                            self.mixer(ui);
+                            self.mixer(ui, viewport_h);
                             if self.demo {
                                 ui.add_space(12.0);
                                 self.simulator(ui);
@@ -453,29 +454,9 @@ impl BeacnApp {
         }
     }
 
-    fn mixer(&mut self, ui: &mut egui::Ui) {
+    fn mixer(&mut self, ui: &mut egui::Ui, viewport_h: f32) {
         let width = ui.available_width();
-        let height = ui.available_height();
-        let gap = 12.0;
-        let min_strip = 220.0;
-        let max_strip = 300.0;
-        // Four strips when they fit. Otherwise a 2x2 wrap. Never a clipped row.
-        let columns: usize = if width >= min_strip * 4.0 + gap * 3.0 {
-            4
-        } else if width >= min_strip * 2.0 + gap {
-            2
-        } else {
-            1
-        };
-        let card_w = ((width - gap * (columns as f32 - 1.0)) / columns as f32)
-            .min(max_strip)
-            .max(min_strip.min(width));
-        let rows = 4usize.div_ceil(columns).max(1);
-        // Icon, name, mute, chips, and the add menu. Keep the whole strip on screen.
-        let reserved = 318.0;
-        let row_h = ((height - gap * (rows as f32 - 1.0)) / rows as f32).max(reserved + 120.0);
-        let fader_h = (row_h - reserved).clamp(120.0, 560.0);
-        let group_w = card_w * columns as f32 + gap * (columns as f32 - 1.0);
+        let layout = mixer_layout(width, viewport_h);
         let page = self.engine.page;
         let slots: Vec<_> = self.engine.slots().to_vec();
         let sessions = self.engine.sessions.clone();
@@ -485,30 +466,34 @@ impl BeacnApp {
             .collect();
 
         ui.horizontal(|ui| {
-            ui.add_space(((width - group_w) * 0.5).max(0.0));
+            ui.add_space(((width - layout.group_w) * 0.5).max(0.0));
             ui.vertical(|ui| {
-                ui.set_width(group_w);
+                ui.set_width(layout.group_w);
+                ui.set_min_width(layout.group_w);
+                ui.set_max_width(layout.group_w);
                 egui::Grid::new("dials")
-                    .num_columns(columns)
-                    .spacing([gap, gap])
-                    .min_col_width(card_w)
-                    .max_col_width(card_w)
+                    .num_columns(layout.columns)
+                    .spacing([STRIP_GAP, STRIP_GAP])
+                    .min_col_width(layout.card_w)
+                    .max_col_width(layout.card_w)
                     .show(ui, |ui| {
                         for (n, offset) in visible.into_iter().enumerate() {
                             let index = start + offset;
                             ui.vertical(|ui| {
-                                ui.set_width(card_w);
-                                ui.set_min_width(card_w);
+                                ui.set_width(layout.card_w);
+                                ui.set_min_width(layout.card_w);
+                                ui.set_max_width(layout.card_w);
                                 self.channel_strip(
                                     ui,
                                     index,
                                     offset,
                                     &slots[index],
                                     &sessions,
-                                    fader_h,
+                                    layout.card_w,
+                                    layout.fader_h,
                                 );
                             });
-                            if (n + 1) % columns == 0 {
+                            if (n + 1) % layout.columns == 0 {
                                 ui.end_row();
                             }
                         }
@@ -524,19 +509,23 @@ impl BeacnApp {
         offset: usize,
         slot: &crate::config::Slot,
         sessions: &[LiveSession],
+        card_w: f32,
         fader_h: f32,
     ) {
         let accent = slot_color(slot);
         let percent_size = (fader_h * 0.11).clamp(22.0, 36.0);
         let name_size = (15.0 + fader_h * 0.012).clamp(16.0, 22.0);
+        let inner_w = (card_w - 24.0).max(80.0);
         Frame::none()
             .fill(STRIP)
             .rounding(Rounding::same(14.0))
             .inner_margin(Margin::same(12.0))
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(40, 46, 58)))
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                let bar = ui.available_width();
+                ui.set_width(inner_w);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                let bar = inner_w;
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(bar, 5.0), Sense::hover());
                 ui.painter().rect_filled(rect, Rounding::same(3.0), accent);
 
@@ -631,18 +620,11 @@ impl BeacnApp {
                     );
                 }
                 let targets = slot.targets.clone();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    for target in &targets {
-                        if self.target_chip(ui, index, target, sessions) {
-                            self.dirty = true;
-                        }
-                    }
-                });
+                self.chip_rows(ui, index, &targets, sessions, inner_w);
 
                 let options = addable_targets(sessions, &targets);
                 ComboBox::from_id_salt(("add-target", index))
-                    .width(ui.available_width())
+                    .width(inner_w)
                     .selected_text("Add app or device")
                     .show_ui(ui, |ui| {
                         if options.is_empty() {
@@ -678,12 +660,68 @@ impl BeacnApp {
             });
     }
 
+    fn chip_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        targets: &[SlotTarget],
+        sessions: &[LiveSession],
+        max_w: f32,
+    ) {
+        let mut row: Vec<SlotTarget> = Vec::new();
+        let mut used = 0.0;
+        let gap = 6.0;
+        for target in targets {
+            let width = chip_width(ui, target, max_w);
+            if !row.is_empty() && used + gap + width > max_w {
+                if self.draw_chip_row(ui, index, &row, sessions, max_w) {
+                    self.dirty = true;
+                }
+                row.clear();
+                used = 0.0;
+            }
+            if !row.is_empty() {
+                used += gap;
+            }
+            used += width;
+            row.push(target.clone());
+        }
+        if self.draw_chip_row(ui, index, &row, sessions, max_w) {
+            self.dirty = true;
+        }
+    }
+
+    fn draw_chip_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        row: &[SlotTarget],
+        sessions: &[LiveSession],
+        max_w: f32,
+    ) -> bool {
+        if row.is_empty() {
+            return false;
+        }
+        let mut dirty = false;
+        ui.horizontal(|ui| {
+            ui.set_max_width(max_w);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for target in row {
+                if self.target_chip(ui, index, target, sessions, max_w) {
+                    dirty = true;
+                }
+            }
+        });
+        dirty
+    }
+
     fn target_chip(
         &mut self,
         ui: &mut egui::Ui,
         index: usize,
         target: &SlotTarget,
         sessions: &[LiveSession],
+        max_w: f32,
     ) -> bool {
         let live = match target {
             SlotTarget::Application { .. } => sessions
@@ -705,7 +743,7 @@ impl BeacnApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     self.draw_target_icon(ui, target, 16.0);
-                    let name = chip_label(target);
+                    let name = ellipsize(ui, &chip_label(target), (max_w - 52.0).max(36.0));
                     let text = if live {
                         RichText::new(name).size(12.0).color(Color32::WHITE)
                     } else {
@@ -1693,6 +1731,76 @@ fn open_folder(file: &std::path::Path) {
     let _ = command.arg(dir).spawn();
 }
 
+const STRIP_GAP: f32 = 12.0;
+const MIN_STRIP: f32 = 228.0;
+const MAX_STRIP: f32 = 320.0;
+
+#[derive(Clone, Copy, Debug)]
+struct MixerLayout {
+    columns: usize,
+    card_w: f32,
+    group_w: f32,
+    fader_h: f32,
+}
+
+/// Column count comes only from the available width and a fixed minimum strip
+/// width. Strip width is then split evenly. Chip text never feeds this.
+fn mixer_layout(width: f32, height: f32) -> MixerLayout {
+    let width = width.max(1.0);
+        let columns = if width + 0.5 >= MIN_STRIP * 4.0 + STRIP_GAP * 3.0 {
+        4
+    } else if width + 0.5 >= MIN_STRIP * 2.0 + STRIP_GAP {
+        2
+    } else {
+        1
+    };
+    let raw = (width - STRIP_GAP * (columns as f32 - 1.0)) / columns as f32;
+    let card_w = raw.min(MAX_STRIP).max(MIN_STRIP.min(width));
+    let group_w = card_w * columns as f32 + STRIP_GAP * (columns as f32 - 1.0);
+    let rows = 4usize.div_ceil(columns).max(1);
+        // Leave room for the icon, name, mute, two chip rows, and the add menu.
+    let reserved = if rows > 1 { 372.0 } else { 300.0 };
+    let row_h = ((height - STRIP_GAP * (rows as f32 - 1.0)) / rows as f32).max(reserved + 120.0);
+    let fader_h = (row_h - reserved).clamp(120.0, 720.0);
+    MixerLayout {
+        columns,
+        card_w,
+        group_w,
+        fader_h,
+    }
+}
+
+fn chip_width(ui: &egui::Ui, target: &SlotTarget, max_w: f32) -> f32 {
+    let label = ellipsize(ui, &chip_label(target), (max_w - 52.0).max(36.0));
+    let font = egui::FontId::proportional(12.0);
+    let text_w = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(label, font, Color32::WHITE)
+            .size()
+            .x
+    });
+    (16.0 + 8.0 + text_w + 22.0 + 16.0).min(max_w)
+}
+
+fn ellipsize(ui: &egui::Ui, text: &str, max_w: f32) -> String {
+    let font = egui::FontId::proportional(12.0);
+    let full = ui.fonts(|fonts| fonts.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE));
+    if full.size().x <= max_w {
+        return text.to_owned();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while chars.len() > 1 {
+        chars.pop();
+        let candidate: String = chars.iter().collect::<String>() + "…";
+        let galley =
+            ui.fonts(|fonts| fonts.layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE));
+        if galley.size().x <= max_w {
+            return candidate;
+        }
+    }
+    "…".into()
+}
+
 const BG: Color32 = Color32::from_rgb(11, 13, 17);
 const HEADER: Color32 = Color32::from_rgb(16, 18, 24);
 const STRIP: Color32 = Color32::from_rgb(22, 26, 34);
@@ -1708,7 +1816,7 @@ fn text_muted() -> Color32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_style, rasterize_app_icon};
+    use super::{apply_style, mixer_layout, rasterize_app_icon, MIN_STRIP, STRIP_GAP};
     use eframe::egui;
 
     #[test]
@@ -1733,6 +1841,43 @@ mod tests {
             egui::Color32::WHITE
         );
         assert_eq!(ctx.theme(), egui::Theme::Dark);
+    }
+
+    #[test]
+    fn strip_layout_never_overflows_tested_window_widths() {
+        // Content widths after the 16 px panel margins on each side.
+        for window_w in [720.0, 930.0, 1280.0, 1920.0, 2560.0] {
+            let width = window_w - 32.0;
+            let layout = mixer_layout(width, 800.0);
+            assert!(
+                layout.group_w <= width + 0.5,
+                "window {window_w}: group {} wider than {width}",
+                layout.group_w
+            );
+            assert!(layout.card_w + 0.5 >= MIN_STRIP.min(width));
+            let expected = if width >= MIN_STRIP * 4.0 + STRIP_GAP * 3.0 {
+                4
+            } else if width >= MIN_STRIP * 2.0 + STRIP_GAP {
+                2
+            } else {
+                1
+            };
+            assert_eq!(layout.columns, expected, "window {window_w}");
+            let even = layout.card_w * layout.columns as f32
+                + STRIP_GAP * (layout.columns as f32 - 1.0);
+            assert!((even - layout.group_w).abs() < 0.5);
+        }
+        // 930 px cannot hold four 228 px strips, so it wraps to 2x2.
+        assert_eq!(mixer_layout(930.0 - 32.0, 700.0).columns, 2);
+        assert_eq!(mixer_layout(720.0 - 32.0, 700.0).columns, 2);
+        assert_eq!(mixer_layout(1280.0 - 32.0, 700.0).columns, 4);
+    }
+
+    #[test]
+    fn taller_viewports_get_taller_faders() {
+        let short = mixer_layout(1200.0, 640.0);
+        let tall = mixer_layout(1200.0, 1100.0);
+        assert!(tall.fader_h > short.fader_h);
     }
 }
 
