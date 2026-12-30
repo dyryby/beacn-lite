@@ -33,11 +33,12 @@ pub struct BeacnApp {
     paste_path: bool,
     icon_drafts: HashMap<usize, String>,
     textures: HashMap<String, TextureHandle>,
-    measured_chrome: f32,
     measured_sim: f32,
+    measured_header: f32,
+    content_w: f32,
+    content_h: f32,
+    compact: bool,
     chip_overflow: Option<usize>,
-    measured_strip: f32,
-    layout_stamp: f32,
     now_line: String,
     last_now_playing: Instant,
     marquee_anchor: Instant,
@@ -56,7 +57,7 @@ struct WindowsTray {
 pub fn run(app: BeacnApp) -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 780.0])
-        .with_min_inner_size([720.0, 640.0])
+        .with_min_inner_size([420.0, 300.0])
         .with_title("Beacn Lite")
         .with_icon(app_icon());
     let options = eframe::NativeOptions {
@@ -88,11 +89,12 @@ impl BeacnApp {
             paste_path: false,
             icon_drafts: HashMap::new(),
             textures: HashMap::new(),
-            measured_chrome: 0.0,
             measured_sim: 118.0,
+            measured_header: 84.0,
+            content_w: 1088.0,
+            content_h: 680.0,
+            compact: false,
             chip_overflow: None,
-            measured_strip: 0.0,
-            layout_stamp: 0.0,
             now_line: String::new(),
             last_now_playing: Instant::now() - Duration::from_secs(10),
             marquee_anchor: Instant::now(),
@@ -126,38 +128,55 @@ impl eframe::App for BeacnApp {
             }
         }
 
-        egui::TopBottomPanel::top("header")
+        let screen = ctx.screen_rect();
+        let margin = if self.compact { SPACE_8 } else { SPACE_16 };
+        self.content_w = (screen.width() - margin * 2.0).max(1.0);
+        self.content_h = (screen.height() - self.measured_header - margin * 2.0).max(1.0);
+        self.compact = wants_compact(self.content_w, self.content_h);
+        let margin = if self.compact { SPACE_8 } else { SPACE_16 };
+
+        let header = egui::TopBottomPanel::top("header")
             .frame(
                 Frame::none()
                     .fill(HEADER)
-                    .inner_margin(Margin::symmetric(SPACE_16, SPACE_12)),
+                    .inner_margin(Margin::symmetric(margin, if self.compact { SPACE_8 } else { SPACE_12 })),
             )
             .show(ctx, |ui| {
                 self.header(ui);
             });
+        self.measured_header = header.response.rect.height();
 
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(BG).inner_margin(Margin::same(SPACE_16)))
+            .frame(Frame::none().fill(BG).inner_margin(Margin::same(margin)))
             .show(ctx, |ui| {
-                self.notices(ui);
+                self.content_w = ui.available_width();
+                self.content_h = ui.available_height();
+                self.compact = wants_compact(self.content_w, self.content_h);
+                if !self.compact {
+                    self.notices(ui);
+                }
                 match self.tab {
                     Tab::Mixer => {
-                        let viewport_h = ui.clip_rect().intersect(ui.max_rect()).height();
-                        let demo_reserve = if self.demo {
-                            self.measured_sim + 12.0
+                        let viewport_h = ui.available_height();
+                        if self.compact {
+                            self.mixer(ui, viewport_h);
                         } else {
-                            0.0
-                        };
-                        ScrollArea::vertical().show(ui, |ui| {
-                            self.mixer(ui, (viewport_h - demo_reserve).max(160.0));
-                            if self.demo {
-                                ui.add_space(12.0);
-                                let sim = self.simulator(ui);
-                                if sim > 1.0 {
-                                    self.measured_sim = sim;
+                            let demo_reserve = if self.demo {
+                                self.measured_sim + 12.0
+                            } else {
+                                0.0
+                            };
+                            ScrollArea::vertical().show(ui, |ui| {
+                                self.mixer(ui, (viewport_h - demo_reserve).max(160.0));
+                                if self.demo {
+                                    ui.add_space(12.0);
+                                    let sim = self.simulator(ui);
+                                    if sim > 1.0 {
+                                        self.measured_sim = sim;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
                     }
                     Tab::Settings => {
                         ScrollArea::vertical().show(ui, |ui| {
@@ -315,13 +334,17 @@ impl BeacnApp {
 
     fn header(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
-        let group_w = mixer_layout(width, 400.0, 300.0).group_w;
+        let group_w = if self.compact {
+            width
+        } else {
+            mixer_layout(width, 400.0, 300.0).group_w
+        };
         let inset = ((width - group_w) * 0.5).max(0.0);
         ui.horizontal(|ui| {
             ui.add_space(inset);
             ui.label(
                 RichText::new("Beacn Lite")
-                    .size(22.0)
+                    .size(if self.compact { 16.0 } else { 22.0 })
                     .strong()
                     .color(Color32::WHITE),
             );
@@ -329,6 +352,8 @@ impl BeacnApp {
             tab_button(ui, &mut self.tab, Tab::Mixer, "Mixer");
             tab_button(ui, &mut self.tab, Tab::Settings, "Settings");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Right-to-left places the first widget on the outer edge.
+                ui.add_space(inset);
                 if ui
                     .add(
                         egui::Button::new(RichText::new("Quit").color(Color32::WHITE))
@@ -340,13 +365,42 @@ impl BeacnApp {
                 }
                 ui.add_space(SPACE_8);
                 self.status_pill(ui);
-                ui.add_space(inset);
             });
         });
-        ui.add_space(SPACE_8);
+        if self.compact {
+            if self.tab == Tab::Mixer && self.engine.page_count() > 1 {
+                ui.horizontal(|ui| {
+                    let page = self.engine.page;
+                    let pages = self.engine.page_count();
+                    if ui
+                        .add_enabled(page > 0, egui::Button::new("‹"))
+                        .clicked()
+                    {
+                        self.engine.set_page(page.saturating_sub(1));
+                        self.editing = None;
+                        self.dirty = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("Page {} of {}", page + 1, pages))
+                            .size(12.0)
+                            .color(text_secondary()),
+                    );
+                    if ui
+                        .add_enabled(page + 1 < pages, egui::Button::new("›"))
+                        .clicked()
+                    {
+                        self.engine.set_page(page + 1);
+                        self.editing = None;
+                        self.dirty = true;
+                    }
+                });
+            }
+            return;
+        }
         if self.tab == Tab::Settings {
             return;
         }
+        ui.add_space(SPACE_8);
         ui.horizontal(|ui| {
             ui.add_space(inset);
             let pages = self.engine.page_count();
@@ -482,24 +536,17 @@ impl BeacnApp {
 
     fn mixer(&mut self, ui: &mut egui::Ui, viewport_h: f32) {
         let width = ui.available_width();
-        let preview = mixer_layout(width, viewport_h, 300.0);
-        let mut chrome = self.strip_chrome(ui, preview.card_w);
-        if self.row_has_duplicate() {
-            chrome += 18.0;
+        if self.compact {
+            self.compact_mixer(ui, width, viewport_h);
+            return;
         }
+        let footer_h = if self.row_has_duplicate() {
+            FOOTER_H
+        } else {
+            0.0
+        };
+        let chrome = strip_chrome(footer_h);
         let layout = mixer_layout(width, viewport_h, chrome);
-        let chip_rows = self.row_chip_rows(ui, preview.card_w);
-        let mut chip_area_h = chip_area_height(chip_rows);
-        if self.row_has_overflow(ui, preview.card_w) {
-            chip_area_h += 36.0;
-        }
-        let footer_h = if self.row_has_duplicate() { 18.0 } else { 0.0 };
-        let layout_key = width + viewport_h + layout.card_w;
-        if (self.layout_stamp - layout_key).abs() > 0.5 {
-            self.measured_strip = 0.0;
-            self.layout_stamp = layout_key;
-        }
-        let mixer_top = ui.min_rect().bottom();
         let page = self.engine.page;
         let slots: Vec<_> = self.engine.slots().to_vec();
         let sessions = self.engine.sessions.clone();
@@ -526,9 +573,6 @@ impl BeacnApp {
                                 ui.set_width(layout.card_w);
                                 ui.set_min_width(layout.card_w);
                                 ui.set_max_width(layout.card_w);
-                                ui.set_min_height(
-                                    chrome_without_chips() + chip_area_h + footer_h + layout.fader_h,
-                                );
                                 self.channel_strip(
                                     ui,
                                     index,
@@ -537,7 +581,6 @@ impl BeacnApp {
                                     &sessions,
                                     layout.card_w,
                                     layout.fader_h,
-                                    chip_area_h,
                                     footer_h,
                                 );
                             });
@@ -548,13 +591,175 @@ impl BeacnApp {
                     });
             });
         });
-        let drawn = ui.min_rect().bottom() - mixer_top;
-        let rows = 4usize.div_ceil(layout.columns).max(1) as f32;
-        let gaps = STRIP_GAP * (rows - 1.0);
-        let chrome_now = ((drawn - gaps) / rows) - layout.fader_h;
-        if chrome_now > 40.0 {
-            self.measured_chrome = chrome_now;
-        }
+    }
+
+    fn compact_mixer(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
+        let gap = 6.0;
+        let columns = 4usize;
+        let card_w = ((width - gap * (columns as f32 - 1.0)) / columns as f32).max(64.0);
+        let chrome = compact_chrome();
+        let fader_h = (height - chrome).clamp(36.0, 720.0);
+        let page = self.engine.page;
+        let slots: Vec<_> = self.engine.slots().to_vec();
+        let start = page * 4;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for offset in 0..4 {
+                let index = start + offset;
+                let Some(slot) = slots.get(index) else {
+                    ui.allocate_exact_size(Vec2::new(card_w, height), Sense::hover());
+                    continue;
+                };
+                ui.vertical(|ui| {
+                    ui.set_width(card_w);
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
+                    self.compact_strip(ui, index, offset, slot, card_w, fader_h);
+                });
+            }
+        });
+    }
+
+    fn compact_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        offset: usize,
+        slot: &crate::config::Slot,
+        card_w: f32,
+        fader_h: f32,
+    ) {
+        let accent = slot_color(slot);
+        let inner_w = (card_w - COMPACT_PAD * 2.0).max(48.0);
+        Frame::none()
+            .fill(STRIP)
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::same(COMPACT_PAD))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(40, 46, 58)))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                let (bar, _) =
+                    ui.allocate_exact_size(Vec2::new(inner_w, COMPACT_BAR_H), Sense::hover());
+                ui.painter().rect_filled(bar, Rounding::same(2.0), accent);
+                ui.add_space(COMPACT_GAP);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, COMPACT_ICON_H),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.set_min_height(COMPACT_ICON_H);
+                        ui.set_max_height(COMPACT_ICON_H);
+                        self.draw_dial_icon(ui, slot, COMPACT_ICON_H, accent);
+                    },
+                );
+                ui.add_space(COMPACT_GAP);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, COMPACT_NAME_H),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.set_min_height(COMPACT_NAME_H);
+                        ui.set_max_height(COMPACT_NAME_H);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&slot.label)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                ui.add_space(COMPACT_GAP);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, fader_h),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.set_min_height(fader_h);
+                        ui.set_max_height(fader_h);
+                        let mut volume = slot.volume;
+                        if vertical_fader(ui, &mut volume, accent, slot.muted, fader_h) {
+                            self.engine.set_volume(index, volume);
+                            self.dirty = true;
+                        }
+                    },
+                );
+                ui.add_space(COMPACT_GAP);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, COMPACT_PERCENT_H),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.set_min_height(COMPACT_PERCENT_H);
+                        ui.set_max_height(COMPACT_PERCENT_H);
+                        let readout = if slot.muted {
+                            RichText::new("MUTE")
+                                .size(13.0)
+                                .strong()
+                                .color(Color32::from_rgb(255, 196, 186))
+                        } else {
+                            RichText::new(format!("{}%", slot.volume))
+                                .size(14.0)
+                                .strong()
+                                .color(Color32::WHITE)
+                        };
+                        ui.add(egui::Label::new(readout).wrap_mode(egui::TextWrapMode::Extend));
+                    },
+                );
+                ui.add_space(COMPACT_GAP);
+
+                let mute_fill = if slot.muted {
+                    Color32::from_rgb(122, 48, 44)
+                } else {
+                    Color32::from_rgb(36, 42, 54)
+                };
+                let mute_label = if slot.muted { "Unmute" } else { "Mute" };
+                if ui
+                    .add_sized(
+                        [inner_w, COMPACT_MUTE_H],
+                        egui::Button::new(
+                            RichText::new(mute_label).size(12.0).color(Color32::WHITE),
+                        )
+                        .fill(mute_fill),
+                    )
+                    .on_hover_text("Mute every app on this dial. A knob press does the same.")
+                    .clicked()
+                {
+                    self.engine.set_muted(index, !slot.muted);
+                    self.dirty = true;
+                }
+                ui.add_space(COMPACT_GAP);
+
+                let count = slot.targets.len();
+                let chip_label = match count {
+                    0 => "No apps".to_string(),
+                    1 => "1 app".to_string(),
+                    n => format!("{n} apps"),
+                };
+                if ui
+                    .add_sized(
+                        [inner_w, COMPACT_CHIP_H],
+                        egui::Button::new(
+                            RichText::new(chip_label).size(11.0).color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(32, 38, 50)),
+                    )
+                    .on_hover_text(format!(
+                        "Dial {}. Assigned apps and Add stay in Edit.",
+                        offset + 1
+                    ))
+                    .clicked()
+                {
+                    self.editing = Some(index);
+                    self.paste_path = false;
+                }
+            });
     }
 
     fn channel_strip(
@@ -566,17 +771,13 @@ impl BeacnApp {
         sessions: &[LiveSession],
         card_w: f32,
         fader_h: f32,
-        chip_area_h: f32,
         footer_h: f32,
     ) {
         let accent = slot_color(slot);
         let percent_size = 22.0;
         let name_size = 16.0;
         let inner_w = (card_w - SPACE_12 * 2.0).max(80.0);
-        let strip_h = (chrome_without_chips() + chip_area_h + footer_h + fader_h)
-            .max(self.measured_strip);
-        let strip_top = ui.cursor().top();
-        let frame = Frame::none()
+        Frame::none()
             .fill(STRIP)
             .rounding(Rounding::same(14.0))
             .inner_margin(Margin::same(SPACE_12))
@@ -585,73 +786,108 @@ impl BeacnApp {
                 ui.set_width(inner_w);
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
-                ui.set_min_height(strip_h - SPACE_12 * 2.0);
-                let bar = inner_w;
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar, 5.0), Sense::hover());
-                ui.painter().rect_filled(rect, Rounding::same(3.0), accent);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let caption = if self.engine.page_count() > 1 {
-                        format!("DIAL {}  ·  SLOT {}", offset + 1, index + 1)
-                    } else {
-                        format!("DIAL {}", offset + 1)
-                    };
-                    ui.label(RichText::new(caption).size(11.0).color(text_muted()));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("Edit")
-                            .on_hover_text("Name, color, and screen image")
-                            .clicked()
-                        {
-                            self.editing = Some(index);
-                            self.paste_path = false;
-                        }
-                    });
-                });
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(inner_w, BAR_H), Sense::hover());
+                ui.painter().rect_filled(bar, Rounding::same(3.0), accent);
 
-                ui.add_space(6.0);
-                ui.vertical_centered(|ui| {
-                    self.draw_dial_icon(ui, slot, 64.0, accent);
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(&slot.label)
-                            .size(name_size)
-                            .strong()
-                            .color(Color32::WHITE),
-                    );
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let side = ((ui.available_width() - 118.0) / 2.0).max(0.0);
-                    ui.add_space(side);
-                    let mut volume = slot.volume;
-                    if vertical_fader(ui, &mut volume, accent, slot.muted, fader_h) {
-                        self.engine.set_volume(index, volume);
-                        self.dirty = true;
-                    }
-                    ui.add_space(10.0);
-                    ui.allocate_ui(Vec2::new(72.0, fader_h), |ui| {
-                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                            ui.add_space(((fader_h - percent_size) * 0.5).max(0.0));
-                            let readout = if slot.muted {
-                                RichText::new("MUTE")
-                                    .size(percent_size * 0.82)
-                                    .strong()
-                                    .color(Color32::from_rgb(255, 196, 186))
-                            } else {
-                                RichText::new(format!("{}%", slot.volume))
-                                    .size(percent_size)
-                                    .strong()
-                                    .color(Color32::WHITE)
-                            };
-                            ui.add(egui::Label::new(readout).wrap_mode(egui::TextWrapMode::Extend));
+                ui.add_space(SLOT_GAP);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, HEADER_H),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_height(HEADER_H);
+                        ui.set_max_height(HEADER_H);
+                        let caption = if self.engine.page_count() > 1 {
+                            format!("DIAL {}  ·  SLOT {}", offset + 1, index + 1)
+                        } else {
+                            format!("DIAL {}", offset + 1)
+                        };
+                        ui.label(RichText::new(caption).size(11.0).color(text_muted()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button("Edit")
+                                .on_hover_text("Name, color, and screen image")
+                                .clicked()
+                            {
+                                self.editing = Some(index);
+                                self.paste_path = false;
+                            }
                         });
-                    });
-                });
+                    },
+                );
 
-                ui.add_space(8.0);
+                ui.add_space(SLOT_GAP);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, ICON_H),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.set_min_height(ICON_H);
+                        ui.set_max_height(ICON_H);
+                        self.draw_dial_icon(ui, slot, ICON_H, accent);
+                    },
+                );
+
+                ui.add_space(SLOT_GAP);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, NAME_H),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.set_min_height(NAME_H);
+                        ui.set_max_height(NAME_H);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&slot.label)
+                                    .size(name_size)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+
+                ui.add_space(SLOT_GAP);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, fader_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_height(fader_h);
+                        ui.set_max_height(fader_h);
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        let side = ((inner_w - 118.0) / 2.0).max(0.0);
+                        ui.add_space(side);
+                        let mut volume = slot.volume;
+                        if vertical_fader(ui, &mut volume, accent, slot.muted, fader_h) {
+                            self.engine.set_volume(index, volume);
+                            self.dirty = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(72.0, fader_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_min_height(fader_h);
+                                let readout = if slot.muted {
+                                    RichText::new("MUTE")
+                                        .size(percent_size * 0.82)
+                                        .strong()
+                                        .color(Color32::from_rgb(255, 196, 186))
+                                } else {
+                                    RichText::new(format!("{}%", slot.volume))
+                                        .size(percent_size)
+                                        .strong()
+                                        .color(Color32::WHITE)
+                                };
+                                ui.add(
+                                    egui::Label::new(readout).wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            },
+                        );
+                    },
+                );
+
+                ui.add_space(SLOT_GAP);
                 let mute_fill = if slot.muted {
                     Color32::from_rgb(122, 48, 44)
                 } else {
@@ -660,7 +896,7 @@ impl BeacnApp {
                 let mute_label = if slot.muted { "Unmute" } else { "Mute" };
                 if ui
                     .add_sized(
-                        [ui.available_width(), 28.0],
+                        [inner_w, MUTE_H],
                         egui::Button::new(RichText::new(mute_label).color(Color32::WHITE))
                             .fill(mute_fill),
                     )
@@ -671,68 +907,101 @@ impl BeacnApp {
                     self.dirty = true;
                 }
 
-                ui.add_space(10.0);
-                ui.label(RichText::new("Assigned").size(11.0).color(text_muted()));
-                if slot.targets.is_empty() {
-                    ui.label(
-                        RichText::new("Nothing assigned yet")
-                            .size(12.0)
-                            .color(text_secondary()),
-                    );
-                }
-                let targets = slot.targets.clone();
-                let chip_top = ui.min_rect().bottom();
-                self.chip_rows(ui, index, &targets, sessions, inner_w, 2);
-                let used = ui.min_rect().bottom() - chip_top;
-                if used < chip_area_h {
-                    ui.add_space(chip_area_h - used);
-                }
+                ui.add_space(SLOT_GAP);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, ASSIGNED_H),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_height(ASSIGNED_H);
+                        ui.set_max_height(ASSIGNED_H);
+                        ui.label(RichText::new("Assigned").size(11.0).color(text_muted()));
+                    },
+                );
 
-                let options = addable_targets(sessions, &targets);
-                ComboBox::from_id_salt(("add-target", index))
-                    .width(inner_w)
-                    .selected_text("Add app or device")
-                    .show_ui(ui, |ui| {
-                        if options.is_empty() {
+                ui.add_space(SLOT_GAP);
+                let targets = slot.targets.clone();
+                let (chip_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(inner_w, CHIP_AREA_H), Sense::hover());
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(chip_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.set_clip_rect(chip_rect.intersect(ui.clip_rect()));
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, CHIP_GAP);
+                        if targets.is_empty() {
                             ui.label(
-                                RichText::new("Play audio in an app to list it here.")
+                                RichText::new("Nothing assigned yet")
                                     .size(12.0)
                                     .color(text_secondary()),
                             );
+                        } else {
+                            self.chip_rows(ui, index, &targets, sessions, inner_w, 2);
                         }
-                        for option in &options {
-                            ui.horizontal(|ui| {
-                                self.draw_target_icon(ui, option, 16.0);
-                                if ui.selectable_label(false, chip_label(option)).clicked() {
-                                    self.engine.add_target(index, option.clone());
-                                    self.dirty = true;
+                    },
+                );
+                // Child layout reports only the chips it drew. Keep the reserved
+                // two-row slot so the Add menu stays on the same line in every strip.
+                let chip_used = ui.cursor().top();
+                if chip_used < chip_rect.bottom() {
+                    ui.add_space(chip_rect.bottom() - chip_used);
+                }
+
+                ui.add_space(SLOT_GAP);
+                let options = addable_targets(sessions, &targets);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, ADD_H),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_height(ADD_H);
+                        ui.set_max_height(ADD_H);
+                        ComboBox::from_id_salt(("add-target", index))
+                            .width(inner_w)
+                            .selected_text("Add app or device")
+                            .show_ui(ui, |ui| {
+                                if options.is_empty() {
+                                    ui.label(
+                                        RichText::new("Play audio in an app to list it here.")
+                                            .size(12.0)
+                                            .color(text_secondary()),
+                                    );
                                 }
-                            });
-                        }
-                    })
-                    .response
-                    .on_hover_text(
-                        "One level for every app on this dial. Apps you add later jump to it.",
-                    );
+                                for option in &options {
+                                    ui.horizontal(|ui| {
+                                        self.draw_target_icon(ui, option, 16.0);
+                                        if ui.selectable_label(false, chip_label(option)).clicked() {
+                                            self.engine.add_target(index, option.clone());
+                                            self.dirty = true;
+                                        }
+                                    });
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "One level for every app on this dial. Apps you add later jump to it.",
+                            );
+                    },
+                );
 
                 if footer_h > 0.0 {
-                    if self.engine.duplicate_target(index) {
-                        ui.label(
-                            RichText::new("Also assigned on another dial")
-                                .size(11.0)
-                                .color(Color32::from_rgb(208, 160, 90)),
-                        )
-                        .on_hover_text("Another dial uses one of these apps.");
-                    } else {
-                        ui.add_space(footer_h);
-                    }
-                }
-                let drawn = ui.min_rect().bottom() - strip_top;
-                if drawn < strip_h {
-                    ui.add_space(strip_h - drawn);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, footer_h),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_min_height(footer_h);
+                            ui.set_max_height(footer_h);
+                            if self.engine.duplicate_target(index) {
+                                ui.label(
+                                    RichText::new("Also assigned on another dial")
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(208, 160, 90)),
+                                )
+                                .on_hover_text("Another dial uses one of these apps.");
+                            }
+                        },
+                    );
                 }
             });
-        self.measured_strip = self.measured_strip.max(frame.response.rect.height());
     }
 
     fn chip_overflow_window(&mut self, ctx: &egui::Context) {
@@ -763,51 +1032,6 @@ impl BeacnApp {
         }
     }
 
-    fn strip_chrome(&self, ui: &egui::Ui, card_w: f32) -> f32 {
-        let inner_w = (card_w - 24.0).max(80.0);
-        let page = self.engine.page;
-        let start = page * 4;
-        let mut chip_h: f32 = 18.0;
-        for offset in 0..4 {
-            let Some(slot) = self.engine.slots().get(start + offset) else {
-                continue;
-            };
-            let rows = chip_row_count(ui, &slot.targets, inner_w).clamp(1, 2);
-            let extra = if chip_row_count(ui, &slot.targets, inner_w) > 2 {
-                36.0
-            } else {
-                0.0
-            };
-            chip_h = chip_h.max(chip_area_height(rows) + extra);
-        }
-        chrome_without_chips() + chip_h
-    }
-
-    fn row_chip_rows(&self, ui: &egui::Ui, card_w: f32) -> usize {
-        let inner_w = (card_w - SPACE_12 * 2.0).max(80.0);
-        let start = self.engine.page * 4;
-        let mut rows = 1usize;
-        for offset in 0..4 {
-            let Some(slot) = self.engine.slots().get(start + offset) else {
-                continue;
-            };
-            rows = rows.max(chip_row_count(ui, &slot.targets, inner_w).clamp(1, 2));
-        }
-        rows
-    }
-
-    fn row_has_overflow(&self, ui: &egui::Ui, card_w: f32) -> bool {
-        let inner_w = (card_w - SPACE_12 * 2.0).max(80.0);
-        let start = self.engine.page * 4;
-        (0..4).any(|offset| {
-            self.engine
-                .slots()
-                .get(start + offset)
-                .map(|slot| chip_row_count(ui, &slot.targets, inner_w) > 2)
-                .unwrap_or(false)
-        })
-    }
-
     fn row_has_duplicate(&self) -> bool {
         let start = self.engine.page * 4;
         (0..4).any(|offset| self.engine.duplicate_target(start + offset))
@@ -826,6 +1050,7 @@ impl BeacnApp {
         let mut row: Vec<SlotTarget> = Vec::new();
         let mut used = 0.0;
         let gap = 6.0;
+        let more_w = 78.0;
         for target in &shown {
             let width = chip_width(ui, target, max_w);
             if !row.is_empty() && used + gap + width > max_w {
@@ -842,23 +1067,40 @@ impl BeacnApp {
             row.push(target.clone());
         }
         if hidden > 0 {
-            let more_w = 72.0;
             if !row.is_empty() && used + gap + more_w > max_w {
                 if self.draw_chip_row(ui, index, &row, sessions, max_w) {
                     self.dirty = true;
                 }
                 row.clear();
             }
-            if self.draw_chip_row(ui, index, &row, sessions, max_w) {
+            let mut dirty = false;
+            ui.horizontal(|ui| {
+                ui.set_max_width(max_w);
+                ui.set_min_height(CHIP_ROW_H);
+                ui.set_max_height(CHIP_ROW_H);
+                ui.spacing_mut().item_spacing.x = gap;
+                for target in &row {
+                    if self.target_chip(ui, index, target, sessions, max_w) {
+                        dirty = true;
+                    }
+                }
+                if ui
+                    .add_sized(
+                        [more_w, CHIP_ROW_H],
+                        egui::Button::new(
+                            RichText::new(format!("+{hidden} more"))
+                                .size(12.0)
+                                .color(Color32::WHITE),
+                        ),
+                    )
+                    .on_hover_text("Show every app on this dial")
+                    .clicked()
+                {
+                    self.chip_overflow = Some(index);
+                }
+            });
+            if dirty {
                 self.dirty = true;
-            }
-            row.clear();
-            if ui
-                .button(format!("+{hidden} more"))
-                .on_hover_text("Show every app on this dial")
-                .clicked()
-            {
-                self.chip_overflow = Some(index);
             }
         } else if self.draw_chip_row(ui, index, &row, sessions, max_w) {
             self.dirty = true;
@@ -879,6 +1121,8 @@ impl BeacnApp {
         let mut dirty = false;
         ui.horizontal(|ui| {
             ui.set_max_width(max_w);
+            ui.set_min_height(CHIP_ROW_H);
+            ui.set_max_height(CHIP_ROW_H);
             ui.spacing_mut().item_spacing.x = 6.0;
             for target in row {
                 if self.target_chip(ui, index, target, sessions, max_w) {
@@ -950,12 +1194,20 @@ impl BeacnApp {
             return;
         };
         let mut open = true;
+        let screen = ctx.screen_rect();
+        let edit_w = 340.0_f32.min((screen.width() - 16.0).max(240.0));
+        let edit_pos = egui::pos2(
+            (screen.center().x - edit_w * 0.5).clamp(screen.left() + 8.0, screen.right() - edit_w - 8.0),
+            (screen.top() + 40.0).min(screen.bottom() - 80.0),
+        );
         egui::Window::new(format!("Edit {}", slot.label))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
-            .default_width(340.0)
-            .default_pos(egui::pos2(420.0, 96.0))
+            .default_width(edit_w)
+            .max_height((screen.height() - 24.0).max(180.0))
+            .vscroll(true)
+            .default_pos(edit_pos)
             .show(ctx, |ui| {
                 ui.label(RichText::new("Name").size(12.0).color(text_muted()));
                 let mut label = slot.label.clone();
@@ -1083,6 +1335,42 @@ impl BeacnApp {
                     };
                     ui.label(RichText::new(text).size(12.0).color(color));
                 }
+
+                ui.add_space(12.0);
+                ui.label(RichText::new("Assigned").size(12.0).color(text_muted()));
+                let sessions = self.engine.sessions.clone();
+                let targets = slot.targets.clone();
+                if targets.is_empty() {
+                    ui.label(
+                        RichText::new("Nothing assigned yet")
+                            .size(12.0)
+                            .color(text_secondary()),
+                    );
+                } else {
+                    self.chip_rows(ui, index, &targets, &sessions, 300.0, 8);
+                }
+                let options = addable_targets(&sessions, &targets);
+                ComboBox::from_id_salt(("edit-add-target", index))
+                    .width(300.0)
+                    .selected_text("Add app or device")
+                    .show_ui(ui, |ui| {
+                        if options.is_empty() {
+                            ui.label(
+                                RichText::new("Play audio in an app to list it here.")
+                                    .size(12.0)
+                                    .color(text_secondary()),
+                            );
+                        }
+                        for option in &options {
+                            ui.horizontal(|ui| {
+                                self.draw_target_icon(ui, option, 16.0);
+                                if ui.selectable_label(false, chip_label(option)).clicked() {
+                                    self.engine.add_target(index, option.clone());
+                                    self.dirty = true;
+                                }
+                            });
+                        }
+                    });
             });
         if !open {
             self.editing = None;
@@ -1131,7 +1419,26 @@ impl BeacnApp {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Settings").size(20.0).strong());
+        let width = ui.available_width();
+        let group_w = if self.compact {
+            width
+        } else {
+            mixer_layout(width, 400.0, 300.0).group_w
+        };
+        let inset = ((width - group_w) * 0.5).max(0.0);
+        ui.horizontal(|ui| {
+            ui.add_space(inset);
+            ui.vertical(|ui| {
+                ui.set_width(group_w);
+                ui.set_min_width(group_w);
+                ui.set_max_width(group_w);
+                self.settings_body(ui);
+            });
+        });
+    }
+
+    fn settings_body(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Settings").size(20.0).strong().color(Color32::WHITE));
         ui.label(
             RichText::new("Device, screen, and startup. Mixer levels stay on the Mixer tab.")
                 .size(13.0)
@@ -1177,23 +1484,34 @@ impl BeacnApp {
             });
             ui.add_space(8.0);
             let mut step = self.engine.config.settings.volume_step_percent;
-            if ui
-                .add(Slider::new(&mut step, 1..=10).text("percent per detent"))
-                .on_hover_text("How far one knob click moves the volume.")
-                .changed()
-            {
-                self.engine.set_step(step);
-                self.dirty = true;
-            }
+            ui.horizontal(|ui| {
+                settings_label(ui, "Volume step");
+                let slider = ui
+                    .add_sized(
+                        [SLIDER_W, 22.0],
+                        Slider::new(&mut step, 1..=10).show_value(false),
+                    )
+                    .on_hover_text("How far one knob click moves the volume.");
+                ui.label(
+                    RichText::new(format!("{step} percent per detent"))
+                        .size(13.0)
+                        .color(Color32::WHITE),
+                );
+                if slider.changed() {
+                    self.engine.set_step(step);
+                    self.dirty = true;
+                }
+            });
         });
 
         ui.add_space(12.0);
         settings_card(ui, "Screen", |ui| {
             let layout = self.engine.config.settings.screen_layout;
             let mut picked = layout;
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 settings_label(ui, "Layout");
                 ComboBox::from_id_salt("screen-layout")
+                    .width(SLIDER_W)
                     .selected_text(layout.label())
                     .show_ui(ui, |ui| {
                         for choice in [
@@ -1264,13 +1582,22 @@ impl BeacnApp {
                 }
             }
             let mut display = self.engine.config.settings.display_brightness;
-            if ui
-                .add(Slider::new(&mut display, 1..=100).text("screen brightness"))
-                .changed()
-            {
-                self.engine.set_display_brightness(display);
-                self.dirty = true;
-            }
+            ui.horizontal(|ui| {
+                settings_label(ui, "Screen brightness");
+                let slider = ui.add_sized(
+                    [SLIDER_W, 22.0],
+                    Slider::new(&mut display, 1..=100).show_value(false),
+                );
+                ui.label(
+                    RichText::new(format!("{display}"))
+                        .size(13.0)
+                        .color(Color32::WHITE),
+                );
+                if slider.changed() {
+                    self.engine.set_display_brightness(display);
+                    self.dirty = true;
+                }
+            });
             ui.horizontal(|ui| {
                 settings_label(ui, "Dim screen after");
                 if let Some(secs) = timeout_choice(
@@ -1566,7 +1893,9 @@ fn vertical_fader(
     let mut changed = false;
     if response.dragged() || response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
-            let t = 1.0 - ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            let track_top = rect.top() + HANDLE_H * 0.5;
+            let track_h = (rect.height() - HANDLE_H).max(1.0);
+            let t = 1.0 - ((pos.y - track_top) / track_h).clamp(0.0, 1.0);
             let next = (t * 100.0).round() as u8;
             if next != *volume {
                 *volume = next;
@@ -1586,7 +1915,11 @@ fn vertical_fader(
         }
     }
 
-    let track = rect.shrink2(Vec2::new(10.0, 4.0));
+    // Keep the handle inside the allocated slot so 0% and 100% never move the track.
+    let track = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 10.0, rect.top() + HANDLE_H * 0.5),
+        egui::pos2(rect.right() - 10.0, rect.bottom() - HANDLE_H * 0.5),
+    );
     ui.painter()
         .rect_filled(track, Rounding::same(6.0), Color32::from_rgb(10, 12, 16));
     let fill_h = track.height() * (*volume as f32 / 100.0);
@@ -1603,8 +1936,10 @@ fn vertical_fader(
         .rect_filled(fill, Rounding::same(6.0), fill_color);
 
     let handle_y = track.bottom() - fill_h;
-    let handle =
-        egui::Rect::from_center_size(egui::pos2(rect.center().x, handle_y), Vec2::new(26.0, 12.0));
+    let handle = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, handle_y),
+        Vec2::new(26.0, HANDLE_H),
+    );
     ui.painter().rect_filled(
         handle,
         Rounding::same(3.0),
@@ -1638,9 +1973,18 @@ fn settings_card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)
 }
 
 fn settings_label(ui: &mut egui::Ui, text: &str) {
-    ui.allocate_ui(Vec2::new(180.0, 22.0), |ui| {
-        ui.add(egui::Label::new(RichText::new(text).color(Color32::WHITE)).wrap_mode(egui::TextWrapMode::Extend));
-    });
+    ui.allocate_ui_with_layout(
+        Vec2::new(LABEL_W, 22.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(LABEL_W);
+            ui.set_max_width(LABEL_W);
+            ui.add(
+                egui::Label::new(RichText::new(text).color(Color32::WHITE))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+        },
+    );
 }
 
 fn app_icon() -> egui::viewport::IconData {
@@ -1769,6 +2113,7 @@ fn timeout_choice(
         .unwrap_or("Custom");
     let mut picked = current;
     ComboBox::from_id_salt(id)
+        .width(SLIDER_W)
         .selected_text(label)
         .show_ui(ui, |ui| {
             for (secs, name) in choices {
@@ -1920,6 +2265,31 @@ const SPACE_16: f32 = 16.0;
 const STRIP_GAP: f32 = SPACE_12;
 const MIN_STRIP: f32 = 228.0;
 const MAX_STRIP: f32 = 320.0;
+const BAR_H: f32 = 5.0;
+const HEADER_H: f32 = 22.0;
+const ICON_H: f32 = 64.0;
+const NAME_H: f32 = 22.0;
+const MUTE_H: f32 = 28.0;
+const ASSIGNED_H: f32 = 16.0;
+const CHIP_ROW_H: f32 = 28.0;
+const CHIP_GAP: f32 = 6.0;
+const CHIP_AREA_H: f32 = CHIP_ROW_H * 2.0 + CHIP_GAP;
+const ADD_H: f32 = 28.0;
+const FOOTER_H: f32 = 18.0;
+const SLOT_GAP: f32 = SPACE_8;
+const HANDLE_H: f32 = 12.0;
+const LABEL_W: f32 = 168.0;
+const SLIDER_W: f32 = 220.0;
+const COMPACT_W: f32 = 700.0;
+const COMPACT_H: f32 = 600.0;
+const COMPACT_PAD: f32 = 8.0;
+const COMPACT_BAR_H: f32 = 4.0;
+const COMPACT_ICON_H: f32 = 28.0;
+const COMPACT_NAME_H: f32 = 16.0;
+const COMPACT_PERCENT_H: f32 = 18.0;
+const COMPACT_MUTE_H: f32 = 22.0;
+const COMPACT_CHIP_H: f32 = 20.0;
+const COMPACT_GAP: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug)]
 struct MixerLayout {
@@ -1956,29 +2326,46 @@ fn mixer_layout(width: f32, height: f32, chrome: f32) -> MixerLayout {
     }
 }
 
-fn chrome_without_chips() -> f32 {
-    // Padding, color bar, header, icon, name, gaps, mute, assigned label, add menu.
-    SPACE_12 * 2.0
-        + 5.0
-        + SPACE_8
-        + 22.0
-        + SPACE_8
-        + 64.0
-        + SPACE_8
-        + 20.0
-        + SPACE_8
-        + SPACE_8
-        + 28.0
-        + SPACE_8
-        + 16.0
-        + SPACE_8
-        + 28.0
-        + SPACE_8
+fn wants_compact(width: f32, height: f32) -> bool {
+    width < COMPACT_W || height < COMPACT_H
 }
 
-fn chip_area_height(rows: usize) -> f32 {
-    let rows = rows.max(1) as f32;
-    rows * 28.0 + (rows - 1.0) * 6.0
+fn compact_chrome() -> f32 {
+    COMPACT_PAD * 2.0
+        + COMPACT_BAR_H
+        + COMPACT_GAP
+        + COMPACT_ICON_H
+        + COMPACT_GAP
+        + COMPACT_NAME_H
+        + COMPACT_GAP
+        + COMPACT_GAP
+        + COMPACT_PERCENT_H
+        + COMPACT_GAP
+        + COMPACT_MUTE_H
+        + COMPACT_GAP
+        + COMPACT_CHIP_H
+}
+
+/// Height of everything in a strip except the fader. Chip area is always two rows.
+fn strip_chrome(footer_h: f32) -> f32 {
+    SPACE_12 * 2.0
+        + BAR_H
+        + SLOT_GAP
+        + HEADER_H
+        + SLOT_GAP
+        + ICON_H
+        + SLOT_GAP
+        + NAME_H
+        + SLOT_GAP
+        + SLOT_GAP
+        + MUTE_H
+        + SLOT_GAP
+        + ASSIGNED_H
+        + SLOT_GAP
+        + CHIP_AREA_H
+        + SLOT_GAP
+        + ADD_H
+        + footer_h
 }
 
 fn visible_chips(
@@ -2087,7 +2474,9 @@ fn text_muted() -> Color32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_style, mixer_layout, rasterize_app_icon, MIN_STRIP, STRIP_GAP};
+    use super::{
+        apply_style, mixer_layout, rasterize_app_icon, wants_compact, MIN_STRIP, STRIP_GAP,
+    };
     use eframe::egui;
 
     #[test]
@@ -2153,6 +2542,18 @@ mod tests {
         let plain = mixer_layout(1200.0, 780.0, 320.0);
         assert!(wrapped.fader_h < plain.fader_h);
         assert!(wrapped.fader_h + 380.0 <= 780.0 + 0.5);
+    }
+
+    #[test]
+    fn compact_layout_triggers_on_short_or_narrow_content() {
+        // Snapped quarter of 2560x1440 is about 510x350 of window content.
+        assert!(wants_compact(510.0 - 16.0, 350.0 - 48.0));
+        assert!(wants_compact(640.0 - 16.0, 480.0 - 48.0));
+        // Half of a 2560x1440 screen stays in the full strip layout.
+        assert!(!wants_compact(1280.0 - 32.0, 1400.0 - 120.0));
+        assert!(!wants_compact(930.0 - 32.0, 780.0 - 120.0));
+        assert!(wants_compact(699.0, 800.0));
+        assert!(wants_compact(900.0, 599.0));
     }
 }
 
