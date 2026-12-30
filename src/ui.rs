@@ -33,6 +33,8 @@ pub struct BeacnApp {
     paste_path: bool,
     icon_drafts: HashMap<usize, String>,
     textures: HashMap<String, TextureHandle>,
+    measured_chrome: f32,
+    measured_sim: f32,
     now_line: String,
     last_now_playing: Instant,
     marquee_anchor: Instant,
@@ -83,6 +85,8 @@ impl BeacnApp {
             paste_path: false,
             icon_drafts: HashMap::new(),
             textures: HashMap::new(),
+            measured_chrome: 0.0,
+            measured_sim: 118.0,
             now_line: String::new(),
             last_now_playing: Instant::now() - Duration::from_secs(10),
             marquee_anchor: Instant::now(),
@@ -133,11 +137,19 @@ impl eframe::App for BeacnApp {
                 match self.tab {
                     Tab::Mixer => {
                         let viewport_h = ui.clip_rect().intersect(ui.max_rect()).height();
+                        let demo_reserve = if self.demo {
+                            self.measured_sim + 12.0
+                        } else {
+                            0.0
+                        };
                         ScrollArea::vertical().show(ui, |ui| {
-                            self.mixer(ui, viewport_h);
+                            self.mixer(ui, (viewport_h - demo_reserve).max(160.0));
                             if self.demo {
                                 ui.add_space(12.0);
-                                self.simulator(ui);
+                                let sim = self.simulator(ui);
+                                if sim > 1.0 {
+                                    self.measured_sim = sim;
+                                }
                             }
                         });
                     }
@@ -456,7 +468,12 @@ impl BeacnApp {
 
     fn mixer(&mut self, ui: &mut egui::Ui, viewport_h: f32) {
         let width = ui.available_width();
-        let layout = mixer_layout(width, viewport_h);
+        let preview = mixer_layout(width, viewport_h, 300.0);
+        let chrome = self
+            .measured_chrome
+            .max(self.strip_chrome(ui, preview.card_w));
+        let layout = mixer_layout(width, viewport_h, chrome);
+        let mixer_top = ui.min_rect().bottom();
         let page = self.engine.page;
         let slots: Vec<_> = self.engine.slots().to_vec();
         let sessions = self.engine.sessions.clone();
@@ -500,6 +517,13 @@ impl BeacnApp {
                     });
             });
         });
+        let drawn = ui.min_rect().bottom() - mixer_top;
+        let rows = 4usize.div_ceil(layout.columns).max(1) as f32;
+        let gaps = STRIP_GAP * (rows - 1.0);
+        let chrome_now = ((drawn - gaps) / rows) - layout.fader_h;
+        if chrome_now > 40.0 {
+            self.measured_chrome = chrome_now;
+        }
     }
 
     fn channel_strip(
@@ -658,6 +682,27 @@ impl BeacnApp {
                     .on_hover_text("Another dial uses one of these apps.");
                 }
             });
+    }
+
+    fn strip_chrome(&self, ui: &egui::Ui, card_w: f32) -> f32 {
+        let inner_w = (card_w - 24.0).max(80.0);
+        let page = self.engine.page;
+        let start = page * 4;
+        let mut chip_h: f32 = 18.0;
+        for offset in 0..4 {
+            let Some(slot) = self.engine.slots().get(start + offset) else {
+                continue;
+            };
+            let rows = chip_row_count(ui, &slot.targets, inner_w).max(1);
+            chip_h = chip_h.max(rows as f32 * 28.0 + (rows.saturating_sub(1) as f32) * 6.0);
+        }
+        // Frame padding, color bar, header, icon, name, gaps, mute, assigned
+        // label, wrapped chips, and the add menu. The fader is not included.
+        24.0 + 5.0 + 8.0 + 22.0 + 6.0 + 64.0 + 6.0 + 24.0 + 8.0 + 8.0 + 28.0 + 10.0 + 16.0
+            + chip_h
+            + 8.0
+            + 28.0
+            + 8.0
     }
 
     fn chip_rows(
@@ -1154,7 +1199,8 @@ impl BeacnApp {
         });
     }
 
-    fn simulator(&mut self, ui: &mut egui::Ui) {
+    fn simulator(&mut self, ui: &mut egui::Ui) -> f32 {
+        let top = ui.min_rect().bottom();
         Frame::none()
             .fill(Color32::from_rgb(28, 26, 22))
             .rounding(Rounding::same(12.0))
@@ -1213,6 +1259,7 @@ impl BeacnApp {
                     }
                 });
             });
+        (ui.min_rect().bottom() - top).max(0.0)
     }
 
     fn draw_dial_icon(
@@ -1745,7 +1792,7 @@ struct MixerLayout {
 
 /// Column count comes only from the available width and a fixed minimum strip
 /// width. Strip width is then split evenly. Chip text never feeds this.
-fn mixer_layout(width: f32, height: f32) -> MixerLayout {
+fn mixer_layout(width: f32, height: f32, chrome: f32) -> MixerLayout {
     let width = width.max(1.0);
         let columns = if width + 0.5 >= MIN_STRIP * 4.0 + STRIP_GAP * 3.0 {
         4
@@ -1758,16 +1805,38 @@ fn mixer_layout(width: f32, height: f32) -> MixerLayout {
     let card_w = raw.min(MAX_STRIP).max(MIN_STRIP.min(width));
     let group_w = card_w * columns as f32 + STRIP_GAP * (columns as f32 - 1.0);
     let rows = 4usize.div_ceil(columns).max(1);
-        // Leave room for the icon, name, mute, two chip rows, and the add menu.
-    let reserved = if rows > 1 { 372.0 } else { 300.0 };
-    let row_h = ((height - STRIP_GAP * (rows as f32 - 1.0)) / rows as f32).max(reserved + 120.0);
-    let fader_h = (row_h - reserved).clamp(120.0, 720.0);
+    let reserved = chrome.max(180.0);
+    let row_h = ((height - STRIP_GAP * (rows as f32 - 1.0)) / rows as f32).max(80.0);
+    // Fader gets whatever height is left after the measured rest of the strip.
+    let fader_h = (row_h - reserved).clamp(72.0, 720.0);
     MixerLayout {
         columns,
         card_w,
         group_w,
         fader_h,
     }
+}
+
+fn chip_row_count(ui: &egui::Ui, targets: &[SlotTarget], max_w: f32) -> usize {
+    if targets.is_empty() {
+        return 1;
+    }
+    let mut rows = 1usize;
+    let mut used = 0.0;
+    let gap = 6.0;
+    for target in targets {
+        let width = chip_width(ui, target, max_w);
+        if used > 0.0 && used + gap + width > max_w {
+            rows += 1;
+            used = width;
+        } else {
+            if used > 0.0 {
+                used += gap;
+            }
+            used += width;
+        }
+    }
+    rows
 }
 
 fn chip_width(ui: &egui::Ui, target: &SlotTarget, max_w: f32) -> f32 {
@@ -1848,7 +1917,7 @@ mod tests {
         // Content widths after the 16 px panel margins on each side.
         for window_w in [720.0, 930.0, 1280.0, 1920.0, 2560.0] {
             let width = window_w - 32.0;
-            let layout = mixer_layout(width, 800.0);
+            let layout = mixer_layout(width, 800.0, 320.0);
             assert!(
                 layout.group_w <= width + 0.5,
                 "window {window_w}: group {} wider than {width}",
@@ -1868,16 +1937,20 @@ mod tests {
             assert!((even - layout.group_w).abs() < 0.5);
         }
         // 930 px cannot hold four 228 px strips, so it wraps to 2x2.
-        assert_eq!(mixer_layout(930.0 - 32.0, 700.0).columns, 2);
-        assert_eq!(mixer_layout(720.0 - 32.0, 700.0).columns, 2);
-        assert_eq!(mixer_layout(1280.0 - 32.0, 700.0).columns, 4);
+        assert_eq!(mixer_layout(930.0 - 32.0, 700.0, 320.0).columns, 2);
+        assert_eq!(mixer_layout(720.0 - 32.0, 700.0, 320.0).columns, 2);
+        assert_eq!(mixer_layout(1280.0 - 32.0, 700.0, 320.0).columns, 4);
     }
 
     #[test]
     fn taller_viewports_get_taller_faders() {
-        let short = mixer_layout(1200.0, 640.0);
-        let tall = mixer_layout(1200.0, 1100.0);
+        let short = mixer_layout(1200.0, 640.0, 320.0);
+        let tall = mixer_layout(1200.0, 1100.0, 320.0);
         assert!(tall.fader_h > short.fader_h);
+        let wrapped = mixer_layout(1200.0, 780.0, 380.0);
+        let plain = mixer_layout(1200.0, 780.0, 320.0);
+        assert!(wrapped.fader_h < plain.fader_h);
+        assert!(wrapped.fader_h + 380.0 <= 780.0 + 0.5);
     }
 }
 
