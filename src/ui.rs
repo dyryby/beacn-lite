@@ -51,7 +51,7 @@ struct WindowsTray {
 pub fn run(app: BeacnApp) -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 780.0])
-        .with_min_inner_size([760.0, 620.0])
+        .with_min_inner_size([720.0, 640.0])
         .with_title("Beacn Lite")
         .with_icon(app_icon());
     let options = eframe::NativeOptions {
@@ -95,6 +95,9 @@ impl BeacnApp {
 
 impl eframe::App for BeacnApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Windows reports a light system theme even while this window stays dark.
+        // Re-apply every frame so egui cannot swap in its light text colors.
+        apply_style(ctx);
         self.pump_usb();
         if self.last_sync.elapsed() >= Duration::from_secs(1) {
             self.engine.sync_sessions();
@@ -292,13 +295,21 @@ impl BeacnApp {
 
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Beacn Lite").size(22.0).strong());
+            ui.label(
+                RichText::new("Beacn Lite")
+                    .size(22.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
             ui.add_space(8.0);
             tab_button(ui, &mut self.tab, Tab::Mixer, "Mixer");
             tab_button(ui, &mut self.tab, Tab::Settings, "Settings");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add(egui::Button::new("Quit").fill(Color32::from_rgb(36, 40, 50)))
+                    .add(
+                        egui::Button::new(RichText::new("Quit").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(36, 40, 50)),
+                    )
                     .clicked()
                 {
                     self.quit = true;
@@ -314,30 +325,32 @@ impl BeacnApp {
         ui.horizontal(|ui| {
             let pages = self.engine.page_count();
             let page = self.engine.page;
-            if ui
-                .add_enabled(page > 0, egui::Button::new("‹"))
-                .on_hover_text("Previous group of four dials")
-                .clicked()
-            {
-                self.engine.set_page(page.saturating_sub(1));
-                self.editing = None;
-                self.dirty = true;
+            if pages > 1 {
+                if ui
+                    .add_enabled(page > 0, egui::Button::new("‹"))
+                    .on_hover_text("Previous group of four dials")
+                    .clicked()
+                {
+                    self.engine.set_page(page.saturating_sub(1));
+                    self.editing = None;
+                    self.dirty = true;
+                }
+                ui.label(
+                    RichText::new(format!("Page {} of {}", page + 1, pages))
+                        .size(13.0)
+                        .color(text_secondary()),
+                );
+                if ui
+                    .add_enabled(page + 1 < pages, egui::Button::new("›"))
+                    .on_hover_text("Next group of four dials")
+                    .clicked()
+                {
+                    self.engine.set_page(page + 1);
+                    self.editing = None;
+                    self.dirty = true;
+                }
+                ui.add_space(12.0);
             }
-            ui.label(
-                RichText::new(format!("Page {} of {}", page + 1, pages))
-                    .size(13.0)
-                    .color(text_secondary()),
-            );
-            if ui
-                .add_enabled(page + 1 < pages, egui::Button::new("›"))
-                .on_hover_text("Next group of four dials")
-                .clicked()
-            {
-                self.engine.set_page(page + 1);
-                self.editing = None;
-                self.dirty = true;
-            }
-            ui.add_space(12.0);
             if self.engine.device.is_none() && !self.demo {
                 let mut model = self.engine.model;
                 ComboBox::from_id_salt("model")
@@ -403,7 +416,7 @@ impl BeacnApp {
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                     ui.painter().circle_filled(rect.center(), 4.0, dot);
-                    ui.label(RichText::new(label).size(13.0));
+                    ui.label(RichText::new(label).size(13.0).color(Color32::WHITE));
                 });
             })
             .response
@@ -442,15 +455,27 @@ impl BeacnApp {
 
     fn mixer(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
-        let columns: usize = if width < 620.0 {
-            1
-        } else if width < 980.0 {
+        let height = ui.available_height();
+        let gap = 12.0;
+        let min_strip = 220.0;
+        let max_strip = 300.0;
+        // Four strips when they fit. Otherwise a 2x2 wrap. Never a clipped row.
+        let columns: usize = if width >= min_strip * 4.0 + gap * 3.0 {
+            4
+        } else if width >= min_strip * 2.0 + gap {
             2
         } else {
-            4
+            1
         };
-        let gap = 12.0;
-        let card_w = ((width - gap * (columns as f32 - 1.0)) / columns as f32).max(180.0);
+        let card_w = ((width - gap * (columns as f32 - 1.0)) / columns as f32)
+            .min(max_strip)
+            .max(min_strip.min(width));
+        let rows = 4usize.div_ceil(columns).max(1);
+        // Icon, name, mute, chips, and the add menu. Keep the whole strip on screen.
+        let reserved = 318.0;
+        let row_h = ((height - gap * (rows as f32 - 1.0)) / rows as f32).max(reserved + 120.0);
+        let fader_h = (row_h - reserved).clamp(120.0, 560.0);
+        let group_w = card_w * columns as f32 + gap * (columns as f32 - 1.0);
         let page = self.engine.page;
         let slots: Vec<_> = self.engine.slots().to_vec();
         let sessions = self.engine.sessions.clone();
@@ -459,24 +484,37 @@ impl BeacnApp {
             .filter(|offset| start + offset < slots.len())
             .collect();
 
-        egui::Grid::new("dials")
-            .num_columns(columns)
-            .spacing([gap, gap])
-            .min_col_width(card_w)
-            .max_col_width(card_w)
-            .show(ui, |ui| {
-                for (n, offset) in visible.into_iter().enumerate() {
-                    let index = start + offset;
-                    ui.vertical(|ui| {
-                        ui.set_width(card_w);
-                        ui.set_min_width(card_w);
-                        self.channel_strip(ui, index, offset, &slots[index], &sessions);
+        ui.horizontal(|ui| {
+            ui.add_space(((width - group_w) * 0.5).max(0.0));
+            ui.vertical(|ui| {
+                ui.set_width(group_w);
+                egui::Grid::new("dials")
+                    .num_columns(columns)
+                    .spacing([gap, gap])
+                    .min_col_width(card_w)
+                    .max_col_width(card_w)
+                    .show(ui, |ui| {
+                        for (n, offset) in visible.into_iter().enumerate() {
+                            let index = start + offset;
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
+                                ui.set_min_width(card_w);
+                                self.channel_strip(
+                                    ui,
+                                    index,
+                                    offset,
+                                    &slots[index],
+                                    &sessions,
+                                    fader_h,
+                                );
+                            });
+                            if (n + 1) % columns == 0 {
+                                ui.end_row();
+                            }
+                        }
                     });
-                    if (n + 1) % columns == 0 {
-                        ui.end_row();
-                    }
-                }
             });
+        });
     }
 
     fn channel_strip(
@@ -486,8 +524,11 @@ impl BeacnApp {
         offset: usize,
         slot: &crate::config::Slot,
         sessions: &[LiveSession],
+        fader_h: f32,
     ) {
         let accent = slot_color(slot);
+        let percent_size = (fader_h * 0.11).clamp(22.0, 36.0);
+        let name_size = (15.0 + fader_h * 0.012).clamp(16.0, 22.0);
         Frame::none()
             .fill(STRIP)
             .rounding(Rounding::same(14.0))
@@ -523,7 +564,12 @@ impl BeacnApp {
                 ui.vertical_centered(|ui| {
                     self.draw_dial_icon(ui, slot, 64.0, accent);
                     ui.add_space(6.0);
-                    ui.label(RichText::new(&slot.label).size(16.0).strong());
+                    ui.label(
+                        RichText::new(&slot.label)
+                            .size(name_size)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
                 });
 
                 ui.add_space(8.0);
@@ -531,23 +577,24 @@ impl BeacnApp {
                     let side = ((ui.available_width() - 118.0) / 2.0).max(0.0);
                     ui.add_space(side);
                     let mut volume = slot.volume;
-                    if vertical_fader(ui, &mut volume, accent, slot.muted) {
+                    if vertical_fader(ui, &mut volume, accent, slot.muted, fader_h) {
                         self.engine.set_volume(index, volume);
                         self.dirty = true;
                     }
                     ui.add_space(10.0);
-                    ui.allocate_ui(Vec2::new(64.0, 220.0), |ui| {
+                    ui.allocate_ui(Vec2::new(72.0, fader_h), |ui| {
                         ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                            ui.add_space(86.0);
+                            ui.add_space((fader_h * 0.38).max(24.0));
                             let readout = if slot.muted {
                                 RichText::new("MUTE")
-                                    .size(18.0)
+                                    .size(percent_size * 0.82)
                                     .strong()
-                                    .color(Color32::from_rgb(255, 168, 154))
+                                    .color(Color32::from_rgb(255, 196, 186))
                             } else {
                                 RichText::new(format!("{}%", slot.volume))
-                                    .size(22.0)
+                                    .size(percent_size)
                                     .strong()
+                                    .color(Color32::WHITE)
                             };
                             ui.add(egui::Label::new(readout).wrap_mode(egui::TextWrapMode::Extend));
                         });
@@ -564,7 +611,8 @@ impl BeacnApp {
                 if ui
                     .add_sized(
                         [ui.available_width(), 28.0],
-                        egui::Button::new(mute_label).fill(mute_fill),
+                        egui::Button::new(RichText::new(mute_label).color(Color32::WHITE))
+                            .fill(mute_fill),
                     )
                     .on_hover_text("Mute every app on this dial. A knob press does the same.")
                     .clicked()
@@ -659,9 +707,11 @@ impl BeacnApp {
                     self.draw_target_icon(ui, target, 16.0);
                     let name = chip_label(target);
                     let text = if live {
-                        RichText::new(name).size(12.0)
+                        RichText::new(name).size(12.0).color(Color32::WHITE)
                     } else {
-                        RichText::new(name).size(12.0).color(text_secondary())
+                        RichText::new(name)
+                            .size(12.0)
+                            .color(Color32::from_rgb(214, 220, 230))
                     };
                     ui.label(text);
                     if ui
@@ -1280,7 +1330,7 @@ fn tab_button(ui: &mut egui::Ui, current: &mut Tab, tab: Tab, label: &str) {
     };
     if ui
         .add(
-            egui::Button::new(label)
+            egui::Button::new(RichText::new(label).color(Color32::WHITE))
                 .fill(fill)
                 .min_size(Vec2::new(78.0, 28.0)),
         )
@@ -1290,8 +1340,14 @@ fn tab_button(ui: &mut egui::Ui, current: &mut Tab, tab: Tab, label: &str) {
     }
 }
 
-fn vertical_fader(ui: &mut egui::Ui, volume: &mut u8, accent: Color32, muted: bool) -> bool {
-    let size = Vec2::new(34.0, 220.0);
+fn vertical_fader(
+    ui: &mut egui::Ui,
+    volume: &mut u8,
+    accent: Color32,
+    muted: bool,
+    height: f32,
+) -> bool {
+    let size = Vec2::new(36.0, height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let mut changed = false;
     if response.dragged() || response.clicked() {
@@ -1652,7 +1708,8 @@ fn text_muted() -> Color32 {
 
 #[cfg(test)]
 mod tests {
-    use super::rasterize_app_icon;
+    use super::{apply_style, rasterize_app_icon};
+    use eframe::egui;
 
     #[test]
     fn bundled_icon_is_square_rgba() {
@@ -1661,34 +1718,60 @@ mod tests {
         assert_eq!(rgba.len(), 32 * 32 * 4);
         assert!(rgba.iter().any(|byte| *byte != 0));
     }
+
+    #[test]
+    fn dark_theme_keeps_white_text_even_if_system_asks_for_light() {
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        ctx.set_theme(egui::ThemePreference::Light);
+        apply_style(&ctx);
+        let style = ctx.style();
+        assert!(style.visuals.dark_mode);
+        assert_eq!(style.visuals.text_color(), egui::Color32::WHITE);
+        assert_eq!(
+            style.visuals.widgets.inactive.fg_stroke.color,
+            egui::Color32::WHITE
+        );
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+    }
 }
 
 fn apply_style(ctx: &egui::Context) {
+    // egui 0.29 defaults to ThemePreference::System. On Windows light mode that
+    // swaps in dark text, while this window keeps painting dark panels.
+    ctx.set_theme(egui::ThemePreference::Dark);
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.visuals = egui::Visuals::dark();
     style.visuals.dark_mode = true;
     style.visuals.window_fill = BG;
     style.visuals.panel_fill = BG;
     style.visuals.faint_bg_color = STRIP;
     style.visuals.extreme_bg_color = Color32::from_rgb(10, 12, 16);
     style.visuals.code_bg_color = Color32::from_rgb(10, 12, 16);
-    style.visuals.override_text_color = Some(Color32::from_rgb(244, 246, 250));
-    let text = Stroke::new(1.0_f32, Color32::from_rgb(244, 246, 250));
+    style.visuals.override_text_color = Some(Color32::WHITE);
+    let text = Stroke::new(1.0_f32, Color32::WHITE);
     style.visuals.widgets.noninteractive.fg_stroke = text;
     style.visuals.widgets.noninteractive.bg_fill = STRIP;
     style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 42, 54);
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(36, 42, 54);
     style.visuals.widgets.inactive.fg_stroke = text;
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 56, 72);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 56, 72);
     style.visuals.widgets.hovered.fg_stroke = text;
     style.visuals.widgets.active.bg_fill = Color32::from_rgb(58, 68, 88);
+    style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(58, 68, 88);
     style.visuals.widgets.active.fg_stroke = text;
     style.visuals.widgets.open.bg_fill = Color32::from_rgb(36, 42, 54);
+    style.visuals.widgets.open.weak_bg_fill = Color32::from_rgb(36, 42, 54);
     style.visuals.widgets.open.fg_stroke = text;
     style.visuals.selection.bg_fill = Color32::from_rgb(56, 84, 122);
     style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(120, 164, 214));
     style.visuals.slider_trailing_fill = true;
     style.visuals.window_rounding = Rounding::same(10.0);
     style.spacing.slider_width = 220.0;
-    ctx.set_style(style);
+    let style = std::sync::Arc::new(style);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
 }
