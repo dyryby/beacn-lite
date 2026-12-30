@@ -35,6 +35,9 @@ pub struct BeacnApp {
     textures: HashMap<String, TextureHandle>,
     measured_chrome: f32,
     measured_sim: f32,
+    chip_overflow: Option<usize>,
+    measured_strip: f32,
+    layout_stamp: f32,
     now_line: String,
     last_now_playing: Instant,
     marquee_anchor: Instant,
@@ -87,6 +90,9 @@ impl BeacnApp {
             textures: HashMap::new(),
             measured_chrome: 0.0,
             measured_sim: 118.0,
+            chip_overflow: None,
+            measured_strip: 0.0,
+            layout_stamp: 0.0,
             now_line: String::new(),
             last_now_playing: Instant::now() - Duration::from_secs(10),
             marquee_anchor: Instant::now(),
@@ -124,14 +130,14 @@ impl eframe::App for BeacnApp {
             .frame(
                 Frame::none()
                     .fill(HEADER)
-                    .inner_margin(Margin::symmetric(16.0, 12.0)),
+                    .inner_margin(Margin::symmetric(SPACE_16, SPACE_12)),
             )
             .show(ctx, |ui| {
                 self.header(ui);
             });
 
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(BG).inner_margin(Margin::same(16.0)))
+            .frame(Frame::none().fill(BG).inner_margin(Margin::same(SPACE_16)))
             .show(ctx, |ui| {
                 self.notices(ui);
                 match self.tab {
@@ -162,6 +168,7 @@ impl eframe::App for BeacnApp {
             });
 
         self.edit_window(ctx);
+        self.chip_overflow_window(ctx);
 
         let interval = if self.engine.device.is_some() {
             40
@@ -307,7 +314,11 @@ impl BeacnApp {
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let group_w = mixer_layout(width, 400.0, 300.0).group_w;
+        let inset = ((width - group_w) * 0.5).max(0.0);
         ui.horizontal(|ui| {
+            ui.add_space(inset);
             ui.label(
                 RichText::new("Beacn Lite")
                     .size(22.0)
@@ -327,15 +338,17 @@ impl BeacnApp {
                 {
                     self.quit = true;
                 }
-                ui.add_space(8.0);
+                ui.add_space(SPACE_8);
                 self.status_pill(ui);
+                ui.add_space(inset);
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(SPACE_8);
         if self.tab == Tab::Settings {
             return;
         }
         ui.horizontal(|ui| {
+            ui.add_space(inset);
             let pages = self.engine.page_count();
             let page = self.engine.page;
             if pages > 1 {
@@ -386,6 +399,7 @@ impl BeacnApp {
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(inset);
                 ui.label(
                     RichText::new("Dial press mutes every app on that dial")
                         .size(12.0)
@@ -469,10 +483,22 @@ impl BeacnApp {
     fn mixer(&mut self, ui: &mut egui::Ui, viewport_h: f32) {
         let width = ui.available_width();
         let preview = mixer_layout(width, viewport_h, 300.0);
-        let chrome = self
-            .measured_chrome
-            .max(self.strip_chrome(ui, preview.card_w));
+        let mut chrome = self.strip_chrome(ui, preview.card_w);
+        if self.row_has_duplicate() {
+            chrome += 18.0;
+        }
         let layout = mixer_layout(width, viewport_h, chrome);
+        let chip_rows = self.row_chip_rows(ui, preview.card_w);
+        let mut chip_area_h = chip_area_height(chip_rows);
+        if self.row_has_overflow(ui, preview.card_w) {
+            chip_area_h += 36.0;
+        }
+        let footer_h = if self.row_has_duplicate() { 18.0 } else { 0.0 };
+        let layout_key = width + viewport_h + layout.card_w;
+        if (self.layout_stamp - layout_key).abs() > 0.5 {
+            self.measured_strip = 0.0;
+            self.layout_stamp = layout_key;
+        }
         let mixer_top = ui.min_rect().bottom();
         let page = self.engine.page;
         let slots: Vec<_> = self.engine.slots().to_vec();
@@ -500,6 +526,9 @@ impl BeacnApp {
                                 ui.set_width(layout.card_w);
                                 ui.set_min_width(layout.card_w);
                                 ui.set_max_width(layout.card_w);
+                                ui.set_min_height(
+                                    chrome_without_chips() + chip_area_h + footer_h + layout.fader_h,
+                                );
                                 self.channel_strip(
                                     ui,
                                     index,
@@ -508,6 +537,8 @@ impl BeacnApp {
                                     &sessions,
                                     layout.card_w,
                                     layout.fader_h,
+                                    chip_area_h,
+                                    footer_h,
                                 );
                             });
                             if (n + 1) % layout.columns == 0 {
@@ -535,20 +566,26 @@ impl BeacnApp {
         sessions: &[LiveSession],
         card_w: f32,
         fader_h: f32,
+        chip_area_h: f32,
+        footer_h: f32,
     ) {
         let accent = slot_color(slot);
-        let percent_size = (fader_h * 0.11).clamp(22.0, 36.0);
-        let name_size = (15.0 + fader_h * 0.012).clamp(16.0, 22.0);
-        let inner_w = (card_w - 24.0).max(80.0);
-        Frame::none()
+        let percent_size = 22.0;
+        let name_size = 16.0;
+        let inner_w = (card_w - SPACE_12 * 2.0).max(80.0);
+        let strip_h = (chrome_without_chips() + chip_area_h + footer_h + fader_h)
+            .max(self.measured_strip);
+        let strip_top = ui.cursor().top();
+        let frame = Frame::none()
             .fill(STRIP)
             .rounding(Rounding::same(14.0))
-            .inner_margin(Margin::same(12.0))
+            .inner_margin(Margin::same(SPACE_12))
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(40, 46, 58)))
             .show(ui, |ui| {
                 ui.set_width(inner_w);
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
+                ui.set_min_height(strip_h - SPACE_12 * 2.0);
                 let bar = inner_w;
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(bar, 5.0), Sense::hover());
                 ui.painter().rect_filled(rect, Rounding::same(3.0), accent);
@@ -597,7 +634,7 @@ impl BeacnApp {
                     ui.add_space(10.0);
                     ui.allocate_ui(Vec2::new(72.0, fader_h), |ui| {
                         ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                            ui.add_space((fader_h * 0.38).max(24.0));
+                            ui.add_space(((fader_h - percent_size) * 0.5).max(0.0));
                             let readout = if slot.muted {
                                 RichText::new("MUTE")
                                     .size(percent_size * 0.82)
@@ -644,7 +681,12 @@ impl BeacnApp {
                     );
                 }
                 let targets = slot.targets.clone();
-                self.chip_rows(ui, index, &targets, sessions, inner_w);
+                let chip_top = ui.min_rect().bottom();
+                self.chip_rows(ui, index, &targets, sessions, inner_w, 2);
+                let used = ui.min_rect().bottom() - chip_top;
+                if used < chip_area_h {
+                    ui.add_space(chip_area_h - used);
+                }
 
                 let options = addable_targets(sessions, &targets);
                 ComboBox::from_id_salt(("add-target", index))
@@ -673,15 +715,52 @@ impl BeacnApp {
                         "One level for every app on this dial. Apps you add later jump to it.",
                     );
 
-                if self.engine.duplicate_target(index) {
-                    ui.label(
-                        RichText::new("Also assigned on another dial")
-                            .size(11.0)
-                            .color(Color32::from_rgb(208, 160, 90)),
-                    )
-                    .on_hover_text("Another dial uses one of these apps.");
+                if footer_h > 0.0 {
+                    if self.engine.duplicate_target(index) {
+                        ui.label(
+                            RichText::new("Also assigned on another dial")
+                                .size(11.0)
+                                .color(Color32::from_rgb(208, 160, 90)),
+                        )
+                        .on_hover_text("Another dial uses one of these apps.");
+                    } else {
+                        ui.add_space(footer_h);
+                    }
+                }
+                let drawn = ui.min_rect().bottom() - strip_top;
+                if drawn < strip_h {
+                    ui.add_space(strip_h - drawn);
                 }
             });
+        self.measured_strip = self.measured_strip.max(frame.response.rect.height());
+    }
+
+    fn chip_overflow_window(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.chip_overflow else {
+            return;
+        };
+        let Some(slot) = self.engine.slots().get(index).cloned() else {
+            self.chip_overflow = None;
+            return;
+        };
+        let sessions = self.engine.sessions.clone();
+        let mut open = true;
+        egui::Window::new(format!("{} apps", slot.label))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .default_width(280.0)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(SPACE_8, SPACE_8);
+                for target in &slot.targets {
+                    if self.target_chip(ui, index, target, &sessions, 248.0) {
+                        self.dirty = true;
+                    }
+                }
+            });
+        if !open {
+            self.chip_overflow = None;
+        }
     }
 
     fn strip_chrome(&self, ui: &egui::Ui, card_w: f32) -> f32 {
@@ -693,16 +772,45 @@ impl BeacnApp {
             let Some(slot) = self.engine.slots().get(start + offset) else {
                 continue;
             };
-            let rows = chip_row_count(ui, &slot.targets, inner_w).max(1);
-            chip_h = chip_h.max(rows as f32 * 28.0 + (rows.saturating_sub(1) as f32) * 6.0);
+            let rows = chip_row_count(ui, &slot.targets, inner_w).clamp(1, 2);
+            let extra = if chip_row_count(ui, &slot.targets, inner_w) > 2 {
+                36.0
+            } else {
+                0.0
+            };
+            chip_h = chip_h.max(chip_area_height(rows) + extra);
         }
-        // Frame padding, color bar, header, icon, name, gaps, mute, assigned
-        // label, wrapped chips, and the add menu. The fader is not included.
-        24.0 + 5.0 + 8.0 + 22.0 + 6.0 + 64.0 + 6.0 + 24.0 + 8.0 + 8.0 + 28.0 + 10.0 + 16.0
-            + chip_h
-            + 8.0
-            + 28.0
-            + 8.0
+        chrome_without_chips() + chip_h
+    }
+
+    fn row_chip_rows(&self, ui: &egui::Ui, card_w: f32) -> usize {
+        let inner_w = (card_w - SPACE_12 * 2.0).max(80.0);
+        let start = self.engine.page * 4;
+        let mut rows = 1usize;
+        for offset in 0..4 {
+            let Some(slot) = self.engine.slots().get(start + offset) else {
+                continue;
+            };
+            rows = rows.max(chip_row_count(ui, &slot.targets, inner_w).clamp(1, 2));
+        }
+        rows
+    }
+
+    fn row_has_overflow(&self, ui: &egui::Ui, card_w: f32) -> bool {
+        let inner_w = (card_w - SPACE_12 * 2.0).max(80.0);
+        let start = self.engine.page * 4;
+        (0..4).any(|offset| {
+            self.engine
+                .slots()
+                .get(start + offset)
+                .map(|slot| chip_row_count(ui, &slot.targets, inner_w) > 2)
+                .unwrap_or(false)
+        })
+    }
+
+    fn row_has_duplicate(&self) -> bool {
+        let start = self.engine.page * 4;
+        (0..4).any(|offset| self.engine.duplicate_target(start + offset))
     }
 
     fn chip_rows(
@@ -712,11 +820,13 @@ impl BeacnApp {
         targets: &[SlotTarget],
         sessions: &[LiveSession],
         max_w: f32,
+        max_rows: usize,
     ) {
+        let (shown, hidden) = visible_chips(ui, targets, max_w, max_rows);
         let mut row: Vec<SlotTarget> = Vec::new();
         let mut used = 0.0;
         let gap = 6.0;
-        for target in targets {
+        for target in &shown {
             let width = chip_width(ui, target, max_w);
             if !row.is_empty() && used + gap + width > max_w {
                 if self.draw_chip_row(ui, index, &row, sessions, max_w) {
@@ -731,7 +841,26 @@ impl BeacnApp {
             used += width;
             row.push(target.clone());
         }
-        if self.draw_chip_row(ui, index, &row, sessions, max_w) {
+        if hidden > 0 {
+            let more_w = 72.0;
+            if !row.is_empty() && used + gap + more_w > max_w {
+                if self.draw_chip_row(ui, index, &row, sessions, max_w) {
+                    self.dirty = true;
+                }
+                row.clear();
+            }
+            if self.draw_chip_row(ui, index, &row, sessions, max_w) {
+                self.dirty = true;
+            }
+            row.clear();
+            if ui
+                .button(format!("+{hidden} more"))
+                .on_hover_text("Show every app on this dial")
+                .clicked()
+            {
+                self.chip_overflow = Some(index);
+            }
+        } else if self.draw_chip_row(ui, index, &row, sessions, max_w) {
             self.dirty = true;
         }
     }
@@ -1063,7 +1192,7 @@ impl BeacnApp {
             let layout = self.engine.config.settings.screen_layout;
             let mut picked = layout;
             ui.horizontal_wrapped(|ui| {
-                ui.label("Layout");
+                settings_label(ui, "Layout");
                 ComboBox::from_id_salt("screen-layout")
                     .selected_text(layout.label())
                     .show_ui(ui, |ui| {
@@ -1143,7 +1272,7 @@ impl BeacnApp {
                 self.dirty = true;
             }
             ui.horizontal(|ui| {
-                ui.label("Dim screen after");
+                settings_label(ui, "Dim screen after");
                 if let Some(secs) = timeout_choice(
                     ui,
                     "dim-after",
@@ -1159,7 +1288,7 @@ impl BeacnApp {
                 "Lowers the backlight after you stop using the knobs. Never skips dimming.",
             );
             ui.horizontal(|ui| {
-                ui.label("Turn screen off after");
+                settings_label(ui, "Turn screen off after");
                 if let Some(secs) = timeout_choice(
                     ui,
                     "screen-off",
@@ -1497,14 +1626,21 @@ fn settings_card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)
     Frame::none()
         .fill(STRIP)
         .rounding(Rounding::same(12.0))
-        .inner_margin(Margin::same(14.0))
+        .inner_margin(Margin::same(SPACE_16))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(40, 46, 58)))
         .show(ui, |ui| {
-            ui.set_min_width((width - 28.0).max(240.0));
-            ui.label(RichText::new(title).size(16.0).strong());
-            ui.add_space(8.0);
+            ui.set_min_width((width - SPACE_16 * 2.0).max(240.0));
+            ui.set_max_width((width - SPACE_16 * 2.0).max(240.0));
+            ui.label(RichText::new(title).size(16.0).strong().color(Color32::WHITE));
+            ui.add_space(SPACE_8);
             add(ui);
         });
+}
+
+fn settings_label(ui: &mut egui::Ui, text: &str) {
+    ui.allocate_ui(Vec2::new(180.0, 22.0), |ui| {
+        ui.add(egui::Label::new(RichText::new(text).color(Color32::WHITE)).wrap_mode(egui::TextWrapMode::Extend));
+    });
 }
 
 fn app_icon() -> egui::viewport::IconData {
@@ -1778,7 +1914,10 @@ fn open_folder(file: &std::path::Path) {
     let _ = command.arg(dir).spawn();
 }
 
-const STRIP_GAP: f32 = 12.0;
+const SPACE_8: f32 = 8.0;
+const SPACE_12: f32 = 12.0;
+const SPACE_16: f32 = 16.0;
+const STRIP_GAP: f32 = SPACE_12;
 const MIN_STRIP: f32 = 228.0;
 const MAX_STRIP: f32 = 320.0;
 
@@ -1815,6 +1954,69 @@ fn mixer_layout(width: f32, height: f32, chrome: f32) -> MixerLayout {
         group_w,
         fader_h,
     }
+}
+
+fn chrome_without_chips() -> f32 {
+    // Padding, color bar, header, icon, name, gaps, mute, assigned label, add menu.
+    SPACE_12 * 2.0
+        + 5.0
+        + SPACE_8
+        + 22.0
+        + SPACE_8
+        + 64.0
+        + SPACE_8
+        + 20.0
+        + SPACE_8
+        + SPACE_8
+        + 28.0
+        + SPACE_8
+        + 16.0
+        + SPACE_8
+        + 28.0
+        + SPACE_8
+}
+
+fn chip_area_height(rows: usize) -> f32 {
+    let rows = rows.max(1) as f32;
+    rows * 28.0 + (rows - 1.0) * 6.0
+}
+
+fn visible_chips(
+    ui: &egui::Ui,
+    targets: &[SlotTarget],
+    max_w: f32,
+    max_rows: usize,
+) -> (Vec<SlotTarget>, usize) {
+    if chip_row_count(ui, targets, max_w) <= max_rows {
+        return (targets.to_vec(), 0);
+    }
+    let more_w = 72.0;
+    let mut shown = Vec::new();
+    let mut rows = 1usize;
+    let mut used = 0.0;
+    let gap = 6.0;
+    for (i, target) in targets.iter().enumerate() {
+        let width = chip_width(ui, target, max_w);
+        let needs_more = i + 1 < targets.len();
+        let limit = if rows == max_rows && needs_more {
+            max_w - more_w - gap
+        } else {
+            max_w
+        };
+        if used > 0.0 && used + gap + width > limit {
+            if rows == max_rows {
+                return (shown, targets.len() - i);
+            }
+            rows += 1;
+            used = 0.0;
+        }
+        if used > 0.0 {
+            used += gap;
+        }
+        used += width;
+        shown.push(target.clone());
+    }
+    (shown, 0)
 }
 
 fn chip_row_count(ui: &egui::Ui, targets: &[SlotTarget], max_w: f32) -> usize {
